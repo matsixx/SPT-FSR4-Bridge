@@ -8,7 +8,7 @@
 
 // Offline test of FSR4Native.dll's frame generation (no game): a Unity-like D3D11 window made through the hooks, FSR4
 // upscales with the frame generation flag, the HUD-less event, the options, frames without an upscale (menus), a
-// resize, async compute, and releasing / remaking the swap chain. "Generated" is read off the window's real swap chain:
+// resize, async compute, switching frame generation on and off while the game runs, and releasing / remaking the swap chain. "Generated" is read off the window's real swap chain:
 // with frame generation on, it presents about twice per game frame.
 #include <windows.h>
 #include <d3d11_4.h>
@@ -23,7 +23,7 @@
 
 using Microsoft::WRL::ComPtr;
 
-typedef int (*FgInstallFunction)(const wchar_t*);
+typedef int (*FgInstallFunction)(const wchar_t*, int);
 typedef int (*InitFunction)(const wchar_t*);
 typedef int (*IntFunction)();
 typedef void (*SetIntFunction)(int);
@@ -147,6 +147,9 @@ struct Game
     ComPtr<IDXGISwapChain1> swapChain;
     ComPtr<ID3D11RenderTargetView> backBufferView;
     ComPtr<ID3D11Texture2D> backBuffer;
+    // Like Unity: asked for once, then waited on before every frame without a time limit (here: 2 s, then it counts as frozen)
+    HANDLE frameLatency = nullptr;
+    int frozen = 0;
     // Unity's own texture the camera ends in (copied onto the screen at the end of the frame); null = the camera ends on the screen
     ComPtr<ID3D11Texture2D> cameraTexture;
     ComPtr<ID3D11RenderTargetView> cameraView;
@@ -177,6 +180,7 @@ static float Halton(int index, int base)
 // at the end of the camera, a UI box on top, Present.
 static void RenderFrame(Game& game, const Bridge& bridge, bool upscale, bool frameGeneration)
 {
+    if (game.frameLatency && WaitForSingleObject(game.frameLatency, 2000) != WAIT_OBJECT_0) game.frozen++;
     Inputs& in = game.inputs;
     int frame = game.frame++;
     int slot = frame & 3;
@@ -257,9 +261,39 @@ static double Run(Game& game, const Bridge& bridge, int frames, int measured, bo
     bridge.stats(stats, 5);
     lastUiKept = stats[4] - uiKeptBefore;
     uiKeptBefore = stats[4];
+    if (game.frozen) { printf("FAIL %d waits for the frame latency handle ran out in: %s\n", game.frozen, name); failures++; game.frozen = 0; }
     printf("  %s: %d game frames at %.0f fps -> %u screen presents (%.2f per frame); generating %llu, UI kept out in %llu, status %d\n",
            name, measured, measured / seconds, realAfter - realBefore, ratio, stats[2], lastUiKept, bridge.status());
     return ratio;
+}
+
+static const UINT SWAP_CHAIN_FLAGS = 0x842;   // Unity's: tearing allowed, frame latency handle, mode switch allowed
+
+static bool ViewBackBuffer(Game& game)
+{
+    ComPtr<ID3D11Texture2D>& backBuffer = game.backBuffer;
+    if (FAILED(game.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) return false;
+    // Unity's view: an explicit format (also check the default view works)
+    D3D11_RENDER_TARGET_VIEW_DESC viewDesc = {};
+    viewDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    viewDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11RenderTargetView> defaultView;
+    return SUCCEEDED(game.device->CreateRenderTargetView(backBuffer.Get(), &viewDesc, &game.backBufferView))
+        && SUCCEEDED(game.device->CreateRenderTargetView(backBuffer.Get(), nullptr, &defaultView));
+}
+
+// Unity's resize: its views on the back buffer go first
+static HRESULT Resize(Game& game, UINT width, UINT height)
+{
+    game.backBufferView.Reset();
+    game.backBuffer.Reset();
+    game.context->OMSetRenderTargets(0, nullptr, nullptr);
+    HRESULT result = game.swapChain->ResizeBuffers(2, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, SWAP_CHAIN_FLAGS);
+    if (SUCCEEDED(result) && !ViewBackBuffer(game)) result = E_FAIL;
+    ComPtr<IDXGISwapChain2> swapChain2;
+    game.swapChain.As(&swapChain2);
+    swapChain2->SetMaximumFrameLatency(2);
+    return result;
 }
 
 static bool MakeSwapChain(Game& game, IDXGIFactory2* factory, HWND window, UINT width, UINT height)
@@ -272,17 +306,41 @@ static bool MakeSwapChain(Game& game, IDXGIFactory2* factory, HWND window, UINT 
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = 2;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.Flags = SWAP_CHAIN_FLAGS;
     HRESULT result = factory->CreateSwapChainForHwnd(game.device.Get(), window, &desc, nullptr, nullptr, &game.swapChain);
     if (FAILED(result)) return false;
-    ComPtr<ID3D11Texture2D>& backBuffer = game.backBuffer;
-    if (FAILED(game.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) return false;
-    // Unity's view: an explicit format (also check the default view works)
-    D3D11_RENDER_TARGET_VIEW_DESC viewDesc = {};
-    viewDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    viewDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    ComPtr<ID3D11RenderTargetView> defaultView;
-    return SUCCEEDED(game.device->CreateRenderTargetView(backBuffer.Get(), &viewDesc, &game.backBufferView))
-        && SUCCEEDED(game.device->CreateRenderTargetView(backBuffer.Get(), nullptr, &defaultView));
+    ComPtr<IDXGISwapChain2> swapChain2;
+    if (FAILED(game.swapChain.As(&swapChain2))) return false;
+    if (game.frameLatency) CloseHandle(game.frameLatency);
+    game.frameLatency = swapChain2->GetFrameLatencyWaitableObject();
+    swapChain2->SetMaximumFrameLatency(2);
+    return game.frameLatency && ViewBackBuffer(game);
+}
+
+// Any swap chain on the desktop's picture: the window's middle must show the frame (not black, not the last one)
+static bool OnScreen(Game& game, const Bridge& bridge, HWND window)
+{
+    SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    for (int index = 0; index < 12; index++) { RenderFrame(game, bridge, true, true); Sleep(8); }
+    HDC screen = GetDC(nullptr);
+    POINT corner = {120, 40};   // in the white UI box
+    ClientToScreen(window, &corner);
+    COLORREF color = GetPixel(screen, corner.x, corner.y);
+    POINT grey = {600, 40};
+    ClientToScreen(window, &grey);
+    COLORREF background = GetPixel(screen, grey.x, grey.y);
+    ReleaseDC(nullptr, screen);
+    HWND front = WindowFromPoint(corner);
+    if (front != window)
+    {
+        wchar_t title[64] = L"";
+        GetWindowTextW(front, title, 64);
+        printf("  another window covers the test's: %ls\n", title);
+    }
+    SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    bool right = color != CLR_INVALID && GetRValue(color) > 200 && GetRValue(background) > 30 && GetRValue(background) < 90;
+    if (!right) printf("  on the screen: UI box %06lX, background %06lX\n", color, background);
+    return right;
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -295,6 +353,9 @@ int wmain(int argc, wchar_t** argv)
     auto install = (FgInstallFunction)GetProcAddress(dll, "Fsr4FgInstall");
     auto fgState = (IntFunction)GetProcAddress(dll, "Fsr4FgGetState");
     auto setOptions = (SetOptionsFunction)GetProcAddress(dll, "Fsr4FgSetOptions");
+    auto resizeNeeded = (IntFunction)GetProcAddress(dll, "Fsr4FgResizeNeeded");
+    bool broken = argc > 2 && !wcscmp(argv[2], L"broken");        // the folder's frame generation DLL is not AMD's
+    bool startOff = broken || argc > 2 && !wcscmp(argv[2], L"off");   // the game starts without frame generation
     auto init = (InitFunction)GetProcAddress(dll, "Fsr4Init");
     auto setVerbose = (SetIntFunction)GetProcAddress(dll, "Fsr4SetVerbose");
     Bridge bridge = {};
@@ -305,14 +366,15 @@ int wmain(int argc, wchar_t** argv)
     bridge.status = (IntFunction)GetProcAddress(dll, "Fsr4GetStatus");
     bridge.stats = (GetStatsFunction)GetProcAddress(dll, "Fsr4FgGetStats");
     popLog = (PopLogFunction)GetProcAddress(dll, "Fsr4PopLogLine");
-    Check(install && fgState && setOptions && init && setVerbose && bridge.setEyeFrameParams && bridge.setCamera && renderEventFunc
+    Check(install && fgState && setOptions && resizeNeeded && init && setVerbose && bridge.setEyeFrameParams && bridge.setCamera && renderEventFunc
           && hudlessEventFunc && bridge.status && bridge.stats && popLog, "exports found");
     bridge.renderEvent = (RenderEventFunction)renderEventFunc();
     bridge.hudlessEvent = (RenderEventFunction)hudlessEventFunc();
     setVerbose(1);
 
     // The preloader's call, before the game makes its window's swap chain
-    Check(install(nativeDir.c_str()) == 1, "install: hooks in, waiting for the swap chain");
+    Check(install(nativeDir.c_str(), startOff ? 0 : 1) == 1, "install: hooks in, waiting for the swap chain");
+    Check(!startOff || !GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll"), "AMD's frame generation is only loaded when it is on");
     DrainLog();
 
     WNDCLASSW windowClass = {};
@@ -342,7 +404,7 @@ int wmain(int argc, wchar_t** argv)
     CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     Check(MakeSwapChain(game, factory.Get(), window, 1280, 720), "the game's swap chain made through the hook, back buffer views made");
     DrainLog();
-    Check(fgState() == 2, "frame generation owns the window's swap chain");
+    Check(fgState() == (startOff ? 3 : 2), startOff ? "the window keeps the game's own swap chain" : "frame generation owns the window's swap chain");
     ComPtr<IDXGISwapChain4> asFour;
     Check(SUCCEEDED(game.swapChain.As(&asFour)), "swap chain answers IDXGISwapChain4");
     ComPtr<ID3D11Device> fromSwapChain;
@@ -356,7 +418,50 @@ int wmain(int argc, wchar_t** argv)
     MakeInputs(game.device.Get(), game.inputs, 1280, 720);
     DrainDebugLayer("setup");
 
-    double ratio = Run(game, bridge, 240, 120, true, true, "frame generation on");
+    double ratio;
+    if (startOff)
+    {
+        ratio = Run(game, bridge, 160, 100, true, false, "started without frame generation");
+        Check(ratio < 1.05 && resizeNeeded() == 0, "the game presents as without the mod");
+        Check(OnScreen(game, bridge, window), "the frame is on the screen");
+        Check(SUCCEEDED(Resize(game, 1280, 720)) && fgState() == 3, "a resize while it is off changes nothing");
+        if (broken)   // AMD's frame generation does not work: the game must get its own swap chain back, each time
+        {
+            for (int round = 0; round < 2; round++)
+            {
+                setOptions(1, 0, 1, 0);
+                Check(resizeNeeded() == 1, "switched on: waits for the game's resize");
+                Check(SUCCEEDED(Resize(game, 1280, 720)) && fgState() == -1 && resizeNeeded() == 0, "AMD's part fails: the game has its own swap chain again");
+                ratio = Run(game, bridge, 80, 40, true, true, "after the failure");
+                Check(ratio < 1.05 && bridge.status() == 0 && OnScreen(game, bridge, window), "the game goes on, the frame is on the screen");
+                DrainLog();
+                DrainDebugLayer("failed switch");
+                setOptions(0, 0, 1, 0);
+                Check(fgState() == 3, "switched off again: ready for another try");
+            }
+            printf(failures == 0 ? "ALL PASSED\n" : "%d FAILURE(S)\n", failures);
+            return failures;
+        }
+        // Something else (an overlay) holds the game's swap chain: no switch, and the game goes on
+        ComPtr<IDXGISwapChainMedia> held;
+        Check(SUCCEEDED(game.swapChain.As(&held)), "an interface only the game's own swap chain has");
+        setOptions(1, 0, 1, 0);
+        Check(SUCCEEDED(Resize(game, 1280, 720)) && fgState() == -1, "held by something else: not switched");
+        ratio = Run(game, bridge, 40, 20, true, true, "held by something else");
+        Check(ratio < 1.05 && bridge.status() == 0, "the game goes on");
+        held.Reset();
+        setOptions(0, 0, 1, 0);
+
+        setOptions(1, 0, 1, 0);
+        Check(resizeNeeded() == 1, "switched on: waits for the game's resize");
+        ratio = Run(game, bridge, 20, 10, true, true, "until the resize");
+        Check(ratio < 1.2 && bridge.status() == 0, "the game goes on until then");
+        Check(SUCCEEDED(Resize(game, 1280, 720)) && fgState() == 2 && resizeNeeded() == 0, "switched on by the resize");
+        DrainLog();
+        DrainDebugLayer("switch on");
+    }
+
+    ratio = Run(game, bridge, 240, 120, true, true, "frame generation on");
     DrainLog();
     Check(bridge.status() == 0, "FSR4 upscale status OK");
     Check(ratio > 1.6, "about two screen presents per game frame with frame generation");
@@ -424,7 +529,7 @@ int wmain(int argc, wchar_t** argv)
     game.backBuffer.Reset();
     game.context->OMSetRenderTargets(0, nullptr, nullptr);
     game.context->Flush();
-    result = game.swapChain->ResizeBuffers(0, 1600, 900, DXGI_FORMAT_UNKNOWN, 0);
+    result = game.swapChain->ResizeBuffers(0, 1600, 900, DXGI_FORMAT_UNKNOWN, SWAP_CHAIN_FLAGS);
     DrainLog();
     Check(SUCCEEDED(result), "ResizeBuffers");
     ComPtr<ID3D11Texture2D> resized;
@@ -451,6 +556,63 @@ int wmain(int argc, wchar_t** argv)
     Check(ratio > 1.6, "generating without the HUD-less copy");
     setOptions(1, 0, 1, 0);
     DrainDebugLayer("async + UI");
+
+    // Frame generation switched off and on while the game runs, at Unity's resize
+    MakeInputs(game.device.Get(), game.inputs, 1600, 900);
+    ComPtr<ID3D11Texture2D>().Swap(resized);
+    for (int round = 0; round < 3; round++)
+    {
+        UINT width = round == 1 ? 1280 : 1600, height = round == 1 ? 720 : 900;   // once with a new size at the same time
+        setOptions(0, 0, 1, 0);
+        Check(resizeNeeded() == 1, "switched off: waits for the game's resize");
+        LARGE_INTEGER start, end, frequency;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+        result = Resize(game, width, height);
+        QueryPerformanceCounter(&end);
+        Check(SUCCEEDED(result) && fgState() == 3 && resizeNeeded() == 0, "the game's own swap chain is back");
+        printf("  switching off took %.0f ms\n", (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart);
+        MakeInputs(game.device.Get(), game.inputs, width, height);
+        ratio = Run(game, bridge, 120, 80, true, false, "off again");
+        DXGI_SWAP_CHAIN_DESC1 now = {};
+        game.swapChain->GetDesc1(&now);
+        Check(ratio < 1.05 && bridge.status() == 0 && now.Width == width && now.Height == height && now.BufferCount == 2,
+              "one screen present per game frame, the game's own description");
+        Check(OnScreen(game, bridge, window), "the frame is on the screen");
+        DrainLog();
+        DrainDebugLayer("switched off");
+
+        setOptions(1, 0, 1, 0);
+        QueryPerformanceCounter(&start);
+        result = Resize(game, width, height);
+        QueryPerformanceCounter(&end);
+        Check(SUCCEEDED(result) && fgState() == 2, "AMD's swap chain is behind the game's again");
+        printf("  switching on took %.0f ms\n", (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart);
+        ratio = Run(game, bridge, 160, 100, true, true, "on again");
+        Check(ratio > 1.6 && bridge.status() == 0 && lastUiKept > 0, "generating again, UI kept out");
+        Check(OnScreen(game, bridge, window), "the frame is on the screen");
+        DrainLog();
+        DrainDebugLayer("switched on");
+    }
+
+    setOptions(0, 0, 1, 0);
+    Check(SUCCEEDED(Resize(game, 1600, 900)) && fgState() == 3, "off");
+    for (int index = 0; index < 20; index++)
+    {
+        setOptions(1, 0, 1, 0);
+        if (FAILED(Resize(game, 1600, 900)) || fgState() != 2) { failures++; printf("FAIL quick switching on, round %d\n", index); break; }
+        RenderFrame(game, bridge, true, true);
+        setOptions(0, 0, 1, 0);
+        if (FAILED(Resize(game, 1600, 900)) || fgState() != 3) { failures++; printf("FAIL quick switching off, round %d\n", index); break; }
+        RenderFrame(game, bridge, true, true);
+    }
+    Check(game.frozen == 0 && bridge.status() == 0, "20 quick switches on and off");
+    setOptions(1, 0, 1, 0);
+    Check(SUCCEEDED(Resize(game, 1600, 900)) && fgState() == 2, "on");
+    ratio = Run(game, bridge, 160, 100, true, true, "after quick switching");
+    Check(ratio > 1.6, "generating after quick switching");
+    DrainLog();
+    DrainDebugLayer("quick switching");
 
     // The game releases its swap chain (window remade) and makes a new one
     game.backBufferView.Reset();
@@ -515,7 +677,7 @@ int wmain(int argc, wchar_t** argv)
         game.backBuffer.Reset();
         game.context->OMSetRenderTargets(0, nullptr, nullptr);
         game.context->Flush();
-        result = game.swapChain->ResizeBuffers(0, 1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        result = game.swapChain->ResizeBuffers(0, 1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, SWAP_CHAIN_FLAGS);
         DrainLog();
         drainHdr();
         Check(SUCCEEDED(result), "ResizeBuffers through HDRSix and the bridge");

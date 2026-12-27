@@ -30,10 +30,12 @@ If your card does not support FSR4 and you select it, it will auto fallback to 3
 AMD FSR frame generation puts a generated frame between every two the game renders, for about twice the frames
 on screen. It works from FSR4's own inputs, so **Enable FSR4** must be on too.
 
-1. In the config's **Frame Generation** section, set **Enable Frame Generation = true**.
-2. Restart the game: frame generation has to be in place before the game opens its window (that's what
-   `BepInEx/patchers/FSR4Bridge.Preloader.dll` is for). Switching it off works at once.
+In the config's **Frame Generation** section, set **Enable Frame Generation = true**. You can switch it on and off
+while you play, no restart needed. The very first time, the game may stand still for a few seconds while your graphics
+driver prepares it.
 
+- The game has to run in Borderless or Windowed. In exclusive full screen it waits.
+- It needs `BepInEx/patchers/FSR4Bridge.Preloader.dll`, which gets it ready before the game opens its window.
 - **Async Compute** - generate frames on the graphics card's compute queue. Can be faster.
 - **Keep UI Out Of Generated Frames** (advanced) - keeps the HUD, menus and inventory from being warped. It only
   works when the game resolution matches the window's.

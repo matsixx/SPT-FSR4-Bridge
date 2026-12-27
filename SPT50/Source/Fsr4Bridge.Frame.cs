@@ -52,8 +52,7 @@ namespace FSR4Bridge.Source
         {
             if (_fgHudlessCam != null && Time.frameCount - _pictures[0].LastRenderFrame > 120)
                 AttachFgHudless(null);
-            if (_initOk)
-                SendFgOptions();   // switching frame generation off works in menus too
+            FollowFrameGeneration();
         }
 
         // SPT-VR draws the world with one camera per eye and names them for it

@@ -103,8 +103,8 @@ namespace FSR4Bridge.Source
 
             FrameGeneration = config.Bind(FrameGenerationSection, FrameGenerationKey, false,
                 Ordered("AMD FSR frame generation: a generated frame between every two the game renders. Needs Enable FSR4. " +
-                    "Switching it on takes effect at the next game start; switching it off works at once. " +
-                    "Flatscreen only: it stays off with SPT-VR installed. Works with HDRSix's HDR output.", 2));
+                    "Can be switched on and off while you play; the very first time the game may stand still for a few seconds. Needs the game in Borderless or Windowed. " +
+                    "Flatscreen only: it stays off with SPT-VR installed.", 2));
 
             FgAsyncCompute = config.Bind(FrameGenerationSection, "Async Compute", false,
                 Ordered("Generate frames on the graphics card's compute queue, alongside the next frame. Can be faster; " +

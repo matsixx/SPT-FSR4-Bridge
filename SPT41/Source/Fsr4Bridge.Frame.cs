@@ -99,8 +99,7 @@ namespace FSR4Bridge.Source
                 if (_dmCam != null) DetachDepthCapture();
                 if (_fgHudlessCam != null) AttachFgHudless(null);
             }
-            if (_initOk)
-                SendFgOptions();   // switching frame generation off works in menus too
+            FollowFrameGeneration();
         }
 
         // Called from Fsr4RenderPatch in place of the game's FSR3 wrapper.

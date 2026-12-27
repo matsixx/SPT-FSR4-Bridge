@@ -41,7 +41,11 @@ namespace FSR4Bridge.Source
 
         // AMD frame generation (native FrameGeneration.inl). The preloader installs it before the game's window
         // exists; from here it only gets each frame's camera, the HUD-less event and the options.
-        private const int FG_ACTIVE = 2;   // FgStateCode
+        private const int FG_NOT_INSTALLED = 0, FG_ACTIVE = 2;   // FgStateCode
+        private static bool _fgInstalled;    // the preloader ran
+        private static bool _fgReportDue;    // switched on or off, and the log does not say yet how that went
+        private static bool _fgExclusiveReported;
+        private static int _fgResizeTries, _fgNextResizeFrame;
         private static IntPtr _fgHudlessFunc = IntPtr.Zero;
         private static CommandBuffer _fgHudlessCmd;
         private static Camera _fgHudlessCam;
@@ -108,6 +112,9 @@ namespace FSR4Bridge.Source
 
         [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
         private static extern int Fsr4FgGetState();
+
+        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int Fsr4FgResizeNeeded();
 
         [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
         private static extern void Fsr4FgSetOptions(int enabled, int asyncCompute, int uiProtection, int debugFlags);
@@ -218,66 +225,92 @@ namespace FSR4Bridge.Source
             }
         }
 
+        private static bool FgWanted => Fsr4Config.FrameGeneration.Value && Fsr4Config.Enabled.Value;
+        private static bool FgActive => _fgInstalled && Fsr4FgGetState() == FG_ACTIVE;
+
         // When the plugin loads: the preloader loaded the native bridge and the game's window exists by now, so whether frame
-        // generation took over its swap chain is known (and its log lines are waiting).
+        // generation took its place there is known (and its log lines are waiting).
         public static void ReportFrameGeneration()
         {
-            if (GetModuleHandle(DLL + ".dll") == IntPtr.Zero)
-            {
-                if (Fsr4Config.FrameGeneration.Value)
-                    Plugin.MyLog.LogWarning("[FSR4] Frame generation is on but did not start this session: it starts before the " +
-                        "game's window, so it needs a game restart and BepInEx/patchers/FSR4Bridge.Preloader.dll.");
-                return;
-            }
             try
             {
-                DrainLog();
-                int state = Fsr4FgGetState();
-                if (state == FG_ACTIVE)
+                _fgInstalled = GetModuleHandle(DLL + ".dll") != IntPtr.Zero && Fsr4FgGetState() != FG_NOT_INSTALLED;
+                if (_fgInstalled)
+                    DrainLog();
+                if (FgActive)
                     Plugin.MyLog.LogInfo("[FSR4] Frame generation ready: it runs on frames FSR4 upscales.");
-                else if (state < 0)
-                    Plugin.MyLog.LogWarning("[FSR4] Frame generation could not start this session (the lines above say why).");
+                else if (FgWanted && !_fgInstalled)
+                    WarnFrameGenerationMissing();
             }
             catch (Exception ex)
             {
-                Plugin.MyLog.LogWarning($"[FSR4] frame generation state unavailable: {ex.Message}");
+                _fgInstalled = false;
+                Plugin.MyLog.LogWarning($"[FSR4] frame generation unavailable: {ex.Message}");
             }
+        }
+
+        private static void WarnFrameGenerationMissing()
+        {
+            Plugin.MyLog.LogWarning(_fgInstalled
+                ? "[FSR4] Frame generation could not start (the lines above say why)."
+                : "[FSR4] Frame generation is on but can't run in this session: it needs BepInEx/patchers/FSR4Bridge.Preloader.dll, " +
+                  "and it stays off with SPT-VR installed.");
         }
 
         public static void OnFrameGenerationToggled()
         {
-            if (Fsr4Config.FrameGeneration.Value && !FgActive())
-                Plugin.MyLog.LogInfo("[FSR4] Frame generation starts with the next game start (it has to be there before the game's window).");
+            if (!Fsr4Config.FrameGeneration.Value)
+                return;
+            if (!Fsr4Config.Enabled.Value)
+                Plugin.MyLog.LogInfo("[FSR4] Frame generation works from FSR4's inputs: it starts when Enable FSR4 is on.");
+            else if (!_fgInstalled)
+                WarnFrameGenerationMissing();
         }
 
-        // Changes only when the game remakes its swap chain: asked again once a second
-        private static int _fgActiveCheckedFrame = -1000;
-        private static bool _fgActiveCached;
-        private static bool FgActive()
+        // Every frame, menus too. Switching frame generation on or off swaps what is behind the game's swap chain, which only
+        // works while Unity resizes it: setting the resolution it already has makes it do that.
+        private static void FollowFrameGeneration()
         {
-            if (Time.frameCount - _fgActiveCheckedFrame < 60)
-                return _fgActiveCached;
-            _fgActiveCheckedFrame = Time.frameCount;
-            try { _fgActiveCached = GetModuleHandle(DLL + ".dll") != IntPtr.Zero && Fsr4FgGetState() == FG_ACTIVE; }
-            catch { _fgActiveCached = false; }
-            return _fgActiveCached;
+            if (!_fgInstalled)
+                return;
+            SendFgOptions();
+            bool exclusive = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen;
+            if (exclusive && FgWanted && !_fgExclusiveReported)
+            {
+                _fgExclusiveReported = true;
+                Plugin.MyLog.LogInfo("[FSR4] Frame generation waits: it needs the game in Borderless or Windowed, not in exclusive full screen.");
+            }
+            if (Fsr4FgResizeNeeded() == 0)
+            {
+                if (!_fgReportDue)
+                    return;
+                _fgReportDue = false;
+                DrainLog();
+                if (FgWanted && !FgActive)
+                    WarnFrameGenerationMissing();
+                return;
+            }
+            if (exclusive || Time.frameCount < _fgNextResizeFrame)
+                return;
+            _fgNextResizeFrame = Time.frameCount + 60;
+            if (++_fgResizeTries <= 3)
+                Screen.SetResolution(Screen.width, Screen.height, Screen.fullScreenMode);
+            else if (_fgResizeTries == 4)
+                Plugin.MyLog.LogWarning("[FSR4] Frame generation did not switch: change the game's resolution once, or restart the game.");
         }
 
         private static void SendFgOptions()
         {
             int debugFlags = (Fsr4Config.FgDebugTearLines.Value ? 1 : 0)   // FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES
                            | (Fsr4Config.FgDebugView.Value ? 4 : 0);        // FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW
-            int options = (Fsr4Config.FrameGeneration.Value ? 1 : 0) | (Fsr4Config.FgAsyncCompute.Value ? 2 : 0)
+            int options = (FgWanted ? 1 : 0) | (Fsr4Config.FgAsyncCompute.Value ? 2 : 0)
                         | (Fsr4Config.FgUiProtection.Value ? 4 : 0) | (debugFlags << 3);
             if (options == _fgOptionsSent)
                 return;
             _fgOptionsSent = options;
-            try
-            {
-                Fsr4FgSetOptions(Fsr4Config.FrameGeneration.Value ? 1 : 0, Fsr4Config.FgAsyncCompute.Value ? 1 : 0,
-                                 Fsr4Config.FgUiProtection.Value ? 1 : 0, debugFlags);
-            }
-            catch { }
+            _fgResizeTries = 0;
+            _fgReportDue = true;
+            Fsr4FgSetOptions(FgWanted ? 1 : 0, Fsr4Config.FgAsyncCompute.Value ? 1 : 0, Fsr4Config.FgUiProtection.Value ? 1 : 0, debugFlags);
         }
 
         // The flatscreen camera's world pose for this frame's prepare (AMD's camera info)
@@ -333,15 +366,13 @@ namespace FSR4Bridge.Source
         // per frame).
         private static int PrepareFrameGeneration(Camera cam, int slot, bool dbg)
         {
-            if (!FgActive())
+            bool generate = FgWanted && FgActive;
+            AttachFgHudless(generate && Fsr4Config.FgUiProtection.Value ? cam : null);
+            if (!generate)
                 return 0;
-            SendFgOptions();
-            bool frameGeneration = Fsr4Config.FrameGeneration.Value;
-            if (frameGeneration)
-                SendFgCamera(cam, slot);
-            AttachFgHudless(frameGeneration && Fsr4Config.FgUiProtection.Value ? cam : null);
+            SendFgCamera(cam, slot);
             if (dbg) LogFgStats();
-            return frameGeneration ? FSR4F_FRAMEGEN : 0;
+            return FSR4F_FRAMEGEN;
         }
 
         // The native status reflects the previous frame's async result: any hard error falls back to the game's shader FSR3

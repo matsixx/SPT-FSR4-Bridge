@@ -12,11 +12,14 @@
 // AMD's frame generation is D3D12-only and has to own the window's swap chain, which Unity creates before any
 // plugin runs. So the BepInEx preloader calls Fsr4FgInstall first, which patches the DXGI factory's
 // CreateSwapChain / CreateSwapChainForHwnd vtable slots (one vtable for every factory object). Unity's D3D11
-// swap chain request then gets an FgSwapChain:
+// swap chain request then gets an FgSwapChain. Frame generation off: behind it is the swap chain the game asked for, and
+// every call goes straight to that. Frame generation on:
 // - its back buffer is a texture shared with our D3D12 device, Unity draws into it as usual;
 // - behind it is AMD's frame generation swap chain on gQueue (AMD makes the window's real D3D12 swap chain);
 // - Present: D3D11 hands the frame to D3D12 (fence), it is copied into AMD's back buffer, and AMD presents
 //   the generated frame and then the real one, paced on its own threads.
+// Switching between the two works only inside the game's ResizeBuffers, when it holds no back buffer: a window takes one
+// such swap chain at a time. The C# side makes Unity resize to the size it already has (Fsr4FgResizeNeeded).
 // A frame with an FSR upscale also records FG's prepare pass (FgPrepare: the upscale's depth, motion vectors,
 // jitter and camera), and an event at the end of the main camera copies the frame before the UI is drawn
 // (HUD-less: AMD keeps the UI out of generated frames). A frame without a prepare is presented as it is.
@@ -26,6 +29,7 @@ enum FgStateCode : int
     FG_NOT_INSTALLED = 0,
     FG_WAITING       = 1,    // hooks in, the game's swap chain not made yet (or released)
     FG_ACTIVE        = 2,    // the window presents through AMD's frame generation
+    FG_OFF           = 3,    // the window presents through the game's own swap chain, frame generation can be switched on
     FG_FAILED        = -1,   // install or takeover failed: the game presents through its own swap chain
 };
 static std::atomic<int> gFgState{FG_NOT_INSTALLED};
@@ -40,7 +44,7 @@ static const int kSlotCreateSwapChainForHwnd = 15;   // IDXGIFactory2
 static thread_local int gFgInsideCreate = 0;         // AMD's own real swap chain goes straight through
 
 // Options from C#
-static std::atomic<bool> gFgWanted{true};            // off = present without generated frames (the swap chain stays ours)
+static std::atomic<bool> gFgWanted{true};            // off = no generated frames, and the game's own swap chain from its next resize on
 static std::atomic<bool> gFgAsync{false};
 static std::atomic<bool> gFgUiProtection{true};
 static std::atomic<int>  gFgDebugFlags{0};
@@ -51,7 +55,9 @@ static FgCamera   gFgCameras[PARAM_SLOTS] = {};
 static std::mutex gFgCameraMutex;
 
 class FgSwapChain;
-static FgSwapChain* gFgSwap = nullptr;               // the window's swap chain while it lives (one window)
+static FgSwapChain* gFgGame = nullptr;               // the game window's swap chain while it lives (one window)
+static FgSwapChain* gFgSwap = nullptr;               // the same while AMD's is behind it, else null
+static std::wstring gFgDir;                          // the folder with AMD's DLLs
 
 static ffxContext gFgContext     = nullptr;
 static UINT       gFgCtxWidth    = 0, gFgCtxHeight = 0;
@@ -122,16 +128,144 @@ static void FgReleaseHudless()
     gFgHudlessWorks = false;
 }
 
+// ---------------------------------------------------------------- the frame latency handle
+// Unity asks its swap chain for this handle once, keeps it, and waits on it every frame without a time limit. The one of a
+// swap chain that is gone signals no more, so Unity gets a semaphore of ours that outlives them: a thread passes on
+// every signal of the swap chain behind. One signal = one more frame may be started.
+class FgFrameLatency
+{
+public:
+    ~FgFrameLatency()
+    {
+        Stop();
+        if (!ours)
+            return;
+        ReleaseSemaphore(ours, 8, nullptr);   // like DXGI's: nobody is left waiting
+        CloseHandle(ours);
+    }
+
+    void Start(IDXGISwapChain4* swapChain, UINT maximumLatency, bool amdSwapChain)
+    {
+        behind = swapChain->GetFrameLatencyWaitableObject();
+        if (!behind)
+            return;
+        if (!ours)
+            ours = CreateSemaphoreW(nullptr, 0, 64, nullptr);
+        latency  = (LONG)maximumLatency;
+        limited  = amdSwapChain;
+        passedOn = 0;
+        presents = 0;
+        stop     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread   = CreateThread(nullptr, 0, &Relay, this, 0, nullptr);
+        SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);   // asleep but for a few microseconds a frame
+    }
+
+    void Stop()
+    {
+        if (!thread)
+            return;
+        SetEvent(stop);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        CloseHandle(stop);
+        CloseHandle(behind);
+        thread = stop = behind = nullptr;
+    }
+
+    // Before another swap chain: it hands out its signals from the start, so the one the game took for the frame it is
+    // drawing now must not come twice.
+    void StopForSwitch()
+    {
+        if (!thread)
+            return;
+        Stop();
+        LONG unused = 0;
+        while (WaitForSingleObject(ours, 0) == WAIT_OBJECT_0)
+            unused++;
+        swallow = std::clamp<LONG>(taken + passedOn - unused - presents, 0, latency);
+        taken   = swallow;
+    }
+
+    void Presented() { presents++; }
+
+    HRESULT SetMaximum(IDXGISwapChain4* swapChain, UINT maximumLatency)
+    {
+        if (!thread || !limited || (LONG)maximumLatency >= latency)
+        {
+            HRESULT hr = swapChain->SetMaximumFrameLatency(maximumLatency);
+            if (SUCCEEDED(hr))
+                latency = (LONG)maximumLatency;
+            return hr;
+        }
+        // AMD's takes the difference out of its own semaphore, and waits for signals that were passed on already
+        for (LONG count = latency - (LONG)maximumLatency; count > 0; count--)
+        {
+            WaitForSingleObject(ours, 0);
+            ReleaseSemaphore(behind, 1, nullptr);
+        }
+        latency = (LONG)maximumLatency;
+        return swapChain->SetMaximumFrameLatency(maximumLatency);
+    }
+
+    HANDLE ForGame() const
+    {
+        HANDLE handle = nullptr;
+        if (ours)
+            DuplicateHandle(GetCurrentProcess(), ours, GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        return handle;   // the game closes it
+    }
+
+private:
+    static DWORD WINAPI Relay(void* parameter)
+    {
+        FgFrameLatency* self = static_cast<FgFrameLatency*>(parameter);
+        HANDLE handles[] = {self->stop, self->behind};
+        while (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+        {
+            if (self->swallow > 0)
+            {
+                self->swallow--;
+                continue;
+            }
+            // AMD's gives a few too many at its start: no more than the latency may lie unused
+            LONG unused = 0;
+            if (!ReleaseSemaphore(self->ours, 1, &unused))
+                continue;
+            if (!self->limited || unused < self->latency || WaitForSingleObject(self->ours, 0) != WAIT_OBJECT_0)
+                self->passedOn++;
+        }
+        return 0;
+    }
+
+    HANDLE            ours = nullptr, behind = nullptr, stop = nullptr, thread = nullptr;
+    std::atomic<LONG> latency{1}, passedOn{0}, presents{0}, swallow{0};
+    LONG              taken = 0;         // signals the game had taken without a present, when this swap chain came
+    bool              limited = false;
+};
+
 // ---------------------------------------------------------------- the game's swap chain
 class FgSwapChain final : public IDXGISwapChain4
 {
 public:
-    FgSwapChain(ID3D11Device* unityDevice, IDXGIFactory2* unityFactory, HWND window)
-        : device11(unityDevice), factory(unityFactory), hwnd(window) {}
+    FgSwapChain(ID3D11Device* unityDevice, IDXGIFactory2* unityFactory, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc,
+                const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen)
+        : device11(unityDevice), factory(unityFactory), hwnd(window), requested(desc), hasFullscreenDesc(fullscreen != nullptr)
+    {
+        if (fullscreen)
+            requestedFullscreen = *fullscreen;
+    }
 
     ComPtr<ID3D11Device>    device11;
     ComPtr<IDXGIFactory2>   factory;
     HWND                    hwnd;
+    DXGI_SWAP_CHAIN_DESC1   requested;               // what the game asked for, for making its own swap chain again
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC requestedFullscreen = {};
+    bool                    hasFullscreenDesc;
+    ComPtr<IDXGISwapChain4> game;                    // the game's own swap chain, null while AMD's is behind this
+    FgFrameLatency          frameLatency;
+    UINT                    maximumLatency = 0;      // 0 = the game never set it
+    DXGI_COLOR_SPACE_TYPE   colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    bool                    colorSpaceSet = false;
     ffxContext              context = nullptr;       // AMD's swap chain context
     IDXGISwapChain4*        amd = nullptr;           // AMD's frame generation swap chain (one reference ours)
     ComPtr<ID3D12Resource>  backBuffer12;            // the texture Unity draws into
@@ -145,19 +279,90 @@ public:
     std::atomic<ULONG>      references{1};
     bool                    loggedFirstPresent = false, loggedBufferFailure = false, loggedUnknownInterface = false;
 
-    bool Create(const DXGI_SWAP_CHAIN_DESC1& requested, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen)
+    IDXGISwapChain4* Behind() const { return amd ? amd : game.Get(); }
+
+    // A window swaps a flip model swap chain for another one only
+    bool FlipModel() const
+    {
+        return requested.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD || requested.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    }
+
+    void StartLatency()
+    {
+        if (maximumLatency)
+            Behind()->SetMaximumFrameLatency(maximumLatency);
+        if (colorSpaceSet)
+            Behind()->SetColorSpace1(colorSpace);
+        if (requested.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+        {
+            UINT latency = 1;
+            Behind()->GetMaximumFrameLatency(&latency);
+            frameLatency.Start(Behind(), latency, amd != nullptr);
+        }
+    }
+
+    // The game's own swap chain, as it asked for it
+    HRESULT CreateGameChain()
+    {
+        ComPtr<IDXGISwapChain1> created;
+        HRESULT hr = E_FAIL;
+        for (int attempt = 0; attempt < 50; attempt++)
+        {
+            hr = gRealCreateSwapChainForHwnd(factory.Get(), device11.Get(), hwnd, &requested,
+                                             hasFullscreenDesc ? &requestedFullscreen : nullptr, nullptr, &created);
+            if (hr != E_ACCESSDENIED)
+                break;
+            FlushGameDevice();   // the window's last swap chain is not quite gone
+            Sleep(10);
+        }
+        if (SUCCEEDED(hr))
+            hr = created.As(&game);
+        if (SUCCEEDED(hr))
+            StartLatency();
+        return hr;
+    }
+
+    // D3D11 destroys what was released at its next flush
+    void FlushGameDevice()
+    {
+        ComPtr<ID3D11DeviceContext> immediate;
+        device11->GetImmediateContext(&immediate);
+        immediate->Flush();
+    }
+
+    bool CreateAmdChain()
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0)
+            {
+                FlushGameDevice();
+                Sleep(20);
+            }
+            gFgInsideCreate++;
+            bool created = TryCreateAmdChain();
+            gFgInsideCreate--;
+            if (created)
+            {
+                StartLatency();
+                return true;
+            }
+            DestroyAmdChain();
+        }
+        return false;
+    }
+
+    bool TryCreateAmdChain()
     {
         DXGI_SWAP_CHAIN_DESC1 desc = requested;
-        DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenCopy = {};
-        if (fullscreen)
-            fullscreenCopy = *fullscreen;
+        DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenCopy = requestedFullscreen;
 
         ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 create = {};
         create.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
         create.swapchain      = &amd;
         create.hwnd           = hwnd;
         create.desc           = &desc;
-        create.fullscreenDesc = fullscreen ? &fullscreenCopy : nullptr;
+        create.fullscreenDesc = hasFullscreenDesc ? &fullscreenCopy : nullptr;
         create.dxgiFactory    = factory.Get();
         create.gameQueue      = gQueue.Get();
         ffxCreateContextDescFrameGenerationSwapChainVersionDX12 version = {};
@@ -200,6 +405,10 @@ public:
         return true;
     }
 
+    bool SwitchNeeded() const;
+    HRESULT Switch();
+    bool TakeOver();
+    void DestroyAmdChain();
     void Destroy();
     HRESULT PresentFrame(UINT syncInterval, UINT flags);
     HRESULT Resize(UINT bufferCount, UINT newWidth, UINT newHeight, DXGI_FORMAT newFormat, UINT flags);
@@ -217,6 +426,8 @@ public:
             AddRef();
             return S_OK;
         }
+        if (!amd)
+            return game->QueryInterface(riid, object);
         if (!loggedUnknownInterface)
         {
             loggedUnknownInterface = true;
@@ -239,62 +450,93 @@ public:
     }
 
     // IDXGIObject / IDXGIDeviceSubObject
-    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return amd->SetPrivateData(name, size, data); }
-    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* unknown) override { return amd->SetPrivateDataInterface(name, unknown); }
-    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override { return amd->GetPrivateData(name, size, data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return Behind()->SetPrivateData(name, size, data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* unknown) override { return Behind()->SetPrivateDataInterface(name, unknown); }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override { return Behind()->GetPrivateData(name, size, data); }
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** parent) override { return factory->QueryInterface(riid, parent); }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** device) override { return device11->QueryInterface(riid, device); }
 
     // IDXGISwapChain
-    HRESULT STDMETHODCALLTYPE Present(UINT syncInterval, UINT flags) override { return PresentFrame(syncInterval, flags); }
-    HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID riid, void** surface) override
+    HRESULT STDMETHODCALLTYPE Present(UINT syncInterval, UINT flags) override
     {
+        HRESULT hr = amd ? PresentFrame(syncInterval, flags) : game->Present(syncInterval, flags);
+        if (!(flags & DXGI_PRESENT_TEST))
+            frameLatency.Presented();
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetBuffer(UINT index, REFIID riid, void** surface) override
+    {
+        if (!amd)
+            return game->GetBuffer(index, riid, surface);
         if (!surface)
             return E_POINTER;
         if (!backBuffer11)
             return DXGI_ERROR_INVALID_CALL;
         return backBuffer11->QueryInterface(riid, surface);   // D3D11 flip model: buffer 0 is always the one to draw
     }
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput* target) override { return amd->SetFullscreenState(fullscreen, target); }
-    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* fullscreen, IDXGIOutput** target) override { return amd->GetFullscreenState(fullscreen, target); }
-    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* desc) override { return amd->GetDesc(desc); }
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput* target) override { return Behind()->SetFullscreenState(fullscreen, target); }
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* fullscreen, IDXGIOutput** target) override { return Behind()->GetFullscreenState(fullscreen, target); }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* desc) override { return Behind()->GetDesc(desc); }
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT w, UINT h, DXGI_FORMAT f, UINT flags) override { return Resize(count, w, h, f, flags); }
-    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* parameters) override { return amd->ResizeTarget(parameters); }
-    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** output) override { return amd->GetContainingOutput(output); }
-    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* stats) override { return amd->GetFrameStatistics(stats); }
-    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override { return amd->GetLastPresentCount(count); }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* parameters) override { return Behind()->ResizeTarget(parameters); }
+    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** output) override { return Behind()->GetContainingOutput(output); }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* stats) override { return Behind()->GetFrameStatistics(stats); }
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override { return Behind()->GetLastPresentCount(count); }
 
     // IDXGISwapChain1
-    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* desc) override { return amd->GetDesc1(desc); }
-    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* desc) override { return amd->GetFullscreenDesc(desc); }
-    HRESULT STDMETHODCALLTYPE GetHwnd(HWND* window) override { return amd->GetHwnd(window); }
-    HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID riid, void** unknown) override { return amd->GetCoreWindow(riid, unknown); }
-    HRESULT STDMETHODCALLTYPE Present1(UINT syncInterval, UINT flags, const DXGI_PRESENT_PARAMETERS*) override { return PresentFrame(syncInterval, flags); }
-    BOOL    STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return amd->IsTemporaryMonoSupported(); }
-    HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** output) override { return amd->GetRestrictToOutput(output); }
-    HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* color) override { return amd->SetBackgroundColor(color); }
-    HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* color) override { return amd->GetBackgroundColor(color); }
-    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION rotation) override { return amd->SetRotation(rotation); }
-    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* rotation) override { return amd->GetRotation(rotation); }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* desc) override { return Behind()->GetDesc1(desc); }
+    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* desc) override { return Behind()->GetFullscreenDesc(desc); }
+    HRESULT STDMETHODCALLTYPE GetHwnd(HWND* window) override { return Behind()->GetHwnd(window); }
+    HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID riid, void** unknown) override { return Behind()->GetCoreWindow(riid, unknown); }
+    HRESULT STDMETHODCALLTYPE Present1(UINT syncInterval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) override
+    {
+        if (amd)
+            return Present(syncInterval, flags);
+        HRESULT hr = game->Present1(syncInterval, flags, parameters);
+        if (!(flags & DXGI_PRESENT_TEST))
+            frameLatency.Presented();
+        return hr;
+    }
+    BOOL    STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return Behind()->IsTemporaryMonoSupported(); }
+    HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** output) override { return Behind()->GetRestrictToOutput(output); }
+    HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* color) override { return Behind()->SetBackgroundColor(color); }
+    HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* color) override { return Behind()->GetBackgroundColor(color); }
+    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION rotation) override { return Behind()->SetRotation(rotation); }
+    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* rotation) override { return Behind()->GetRotation(rotation); }
 
     // IDXGISwapChain2
-    HRESULT STDMETHODCALLTYPE SetSourceSize(UINT w, UINT h) override { return amd->SetSourceSize(w, h); }
-    HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* w, UINT* h) override { return amd->GetSourceSize(w, h); }
-    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT latency) override { return amd->SetMaximumFrameLatency(latency); }
-    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* latency) override { return amd->GetMaximumFrameLatency(latency); }
-    HANDLE  STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return amd->GetFrameLatencyWaitableObject(); }
-    HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* matrix) override { return amd->SetMatrixTransform(matrix); }
-    HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* matrix) override { return amd->GetMatrixTransform(matrix); }
+    HRESULT STDMETHODCALLTYPE SetSourceSize(UINT w, UINT h) override { return Behind()->SetSourceSize(w, h); }
+    HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* w, UINT* h) override { return Behind()->GetSourceSize(w, h); }
+    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT latency) override
+    {
+        HRESULT hr = frameLatency.SetMaximum(Behind(), latency);
+        if (SUCCEEDED(hr))
+            maximumLatency = latency;
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* latency) override { return Behind()->GetMaximumFrameLatency(latency); }
+    HANDLE  STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return frameLatency.ForGame(); }
+    HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* matrix) override { return Behind()->SetMatrixTransform(matrix); }
+    HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* matrix) override { return Behind()->GetMatrixTransform(matrix); }
 
     // IDXGISwapChain3 / 4
-    UINT    STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
-    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* support) override { return amd->CheckColorSpaceSupport(space, support); }
-    HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override { return amd->SetColorSpace1(space); }
-    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT w, UINT h, DXGI_FORMAT f, UINT flags, const UINT*, IUnknown* const*) override
+    UINT    STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return amd ? 0 : game->GetCurrentBackBufferIndex(); }
+    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* support) override { return Behind()->CheckColorSpaceSupport(space, support); }
+    HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override
     {
-        return Resize(count, w, h, f, flags);
+        HRESULT hr = Behind()->SetColorSpace1(space);
+        if (SUCCEEDED(hr))
+        {
+            colorSpace = space;
+            colorSpaceSet = true;
+        }
+        return hr;
     }
-    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* metadata) override { return amd->SetHDRMetaData(type, size, metadata); }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT w, UINT h, DXGI_FORMAT f, UINT flags, const UINT* nodeMasks, IUnknown* const* queues) override
+    {
+        return !amd && !SwitchNeeded() ? game->ResizeBuffers1(count, w, h, f, flags, nodeMasks, queues) : Resize(count, w, h, f, flags);
+    }
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* metadata) override { return Behind()->SetHDRMetaData(type, size, metadata); }
 };
 
 // ---------------------------------------------------------------- the frame generation context
@@ -609,6 +851,23 @@ HRESULT FgSwapChain::PresentFrame(UINT syncInterval, UINT flags)
 HRESULT FgSwapChain::Resize(UINT bufferCount, UINT newWidth, UINT newHeight, DXGI_FORMAT newFormat, UINT flags)
 {
     std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
+    if (bufferCount != 0)
+        requested.BufferCount = bufferCount;
+    if (newFormat != DXGI_FORMAT_UNKNOWN)
+        requested.Format = newFormat;
+    requested.Width  = newWidth;
+    requested.Height = newHeight;
+    requested.Flags  = flags;
+
+    if (game)
+    {
+        // It works only when the game holds no back buffer any more, and then the switch can follow
+        HRESULT resized = game->ResizeBuffers(bufferCount, newWidth, newHeight, newFormat, flags);
+        return SUCCEEDED(resized) && SwitchNeeded() ? Switch() : resized;
+    }
+    if (SwitchNeeded())
+        return Switch();
+
     FgDestroyContext(this);   // sized to the old back buffer; the next prepare makes a new one
     WaitQueueIdle();
     backBuffer11.Reset();
@@ -626,9 +885,8 @@ HRESULT FgSwapChain::Resize(UINT bufferCount, UINT newWidth, UINT newHeight, DXG
     return hr;
 }
 
-void FgSwapChain::Destroy()
+void FgSwapChain::DestroyAmdChain()
 {
-    std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
     FgDestroyContext(this);
     if (gQueue)
         WaitQueueIdle();
@@ -648,16 +906,114 @@ void FgSwapChain::Destroy()
     list.Reset();
     for (ComPtr<ID3D12CommandAllocator>& allocator : allocators)
         allocator.Reset();
+    memset(allocatorFence, 0, sizeof(allocatorFence));
+}
+
+void FgSwapChain::Destroy()
+{
+    std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
+    frameLatency.Stop();
+    DestroyAmdChain();
+    game.Reset();
     if (gFgSwap == this)
-    {
         gFgSwap = nullptr;
-        if (gFgState.load() == FG_ACTIVE)
-            gFgState = FG_WAITING;
+    if (gFgGame == this)
+    {
+        gFgGame  = nullptr;
+        gFgState = FG_WAITING;
         LogV("[FSR4] frame generation: the game released its swap chain");
     }
 }
 
-// ---------------------------------------------------------------- taking over the game's swap chain
+// ---------------------------------------------------------------- switching while the game runs
+static bool FgLoadLibraries()
+{
+    if (!LoadFfxLibrary(gFgDir.c_str()) || !pfnConfigure)
+    {
+        Log("[FSR4] frame generation: AMD's FidelityFX loader did not load");
+        return false;
+    }
+    // Preloaded so the loader's by-name lookup finds it (only frame generation needs it)
+    std::wstring frameGenPath = gFgDir + L"\\amd_fidelityfx_framegeneration_dx12.dll";
+    if (!gFrameGenModule)
+        gFrameGenModule = LoadLibraryExW(frameGenPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!gFrameGenModule)
+        Log("[FSR4] frame generation: amd_fidelityfx_framegeneration_dx12.dll did not load (%lu)", GetLastError());
+    return gFrameGenModule != nullptr;
+}
+
+// HDRSix hooks the swap chain it finds at its start, and would lose the game's by a switch
+static bool FgHdrSixLoaded()
+{
+    return GetModuleHandleW(L"HDRSixNative.dll") != nullptr;
+}
+
+// Whether the other swap chain belongs behind this one now
+bool FgSwapChain::SwitchNeeded() const
+{
+    bool wanted = gFgWanted.load() && !gFgBroken && gFgState.load() != FG_FAILED;
+    if (wanted == (amd != nullptr) || !FlipModel())
+        return false;
+    return !FgHdrSixLoaded();
+}
+
+// AMD's swap chain behind this one, for the first time or in place of the game's
+bool FgSwapChain::TakeOver()
+{
+    if (!FgLoadLibraries() || !EnsureDevicesFor(device11.Get()))
+        return false;
+    if (game)
+    {
+        game->AddRef();
+        if (ULONG others = game->Release() - 1)
+        {
+            Log("[FSR4] frame generation: something else holds the game's swap chain (%lu)", others);
+            return false;
+        }
+        frameLatency.StopForSwitch();
+        game.Reset();
+        FlushGameDevice();
+    }
+    gFgStatNextLog = 0;
+    gFgSwap = this;   // FgOwnsDevice from here: nothing rebuilds the device under AMD's queue
+    gFgFailedFlags = -1;
+    if (CreateAmdChain())
+        return true;
+    gFgSwap = nullptr;
+    return false;
+}
+
+// Inside the game's resize: it has let go of every back buffer
+HRESULT FgSwapChain::Switch()
+{
+    HRESULT hr = S_OK;
+    if (amd)
+    {
+        frameLatency.StopForSwitch();
+        DestroyAmdChain();
+        gFgSwap = nullptr;
+        hr = CreateGameChain();
+        gFgState = FG_OFF;
+        Log("[FSR4] frame generation switched off: the game presents through its own swap chain again%s", SUCCEEDED(hr) ? "" : " - FAILED");
+    }
+    else if (TakeOver())
+    {
+        gFgState = FG_ACTIVE;
+        Log("[FSR4] frame generation switched on: the game's swap chain (%ux%u, format %d) presents through AMD's", width, height, (int)format);
+    }
+    else
+    {
+        gFgState = FG_FAILED;
+        if (!game)
+            hr = CreateGameChain();
+        Log("[FSR4] frame generation could not be switched on - the game presents as usual%s", SUCCEEDED(hr) ? "" : " - FAILED");
+    }
+    if (FAILED(hr))
+        Log("[FSR4] the game's swap chain could not be made again (0x%08lX)", (unsigned long)hr);
+    return hr;
+}
+
+// ---------------------------------------------------------------- taking the place of the game's swap chain
 static IDXGISwapChain1* FgCreateFor(IDXGIFactory2* factory, IUnknown* device, HWND window,
                                     const DXGI_SWAP_CHAIN_DESC1& desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen)
 {
@@ -666,42 +1022,46 @@ static IDXGISwapChain1* FgCreateFor(IDXGIFactory2* factory, IUnknown* device, HW
         return nullptr;   // a D3D12 queue: AMD's own real swap chain, or another D3D12 app part
 
     std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
-    if (gFgSwap || gFgBroken || gFgState.load() != FG_WAITING)
+    if (gFgGame)
     {
-        if (gFgSwap)
-            Log("[FSR4] frame generation: a second swap chain (%ux%u) presents as usual", desc.Width, desc.Height);
+        LogV("[FSR4] frame generation: a second swap chain (%ux%u) presents as usual", desc.Width, desc.Height);
         return nullptr;
     }
+    if (gFgState.load() != FG_WAITING)
+        return nullptr;
     if (desc.SampleDesc.Count > 1 || desc.Stereo)
     {
         Log("[FSR4] frame generation: the game asked for a multisampled or stereo swap chain - not taken over");
         return nullptr;
     }
 
-    gFgInsideCreate++;
-    FgSwapChain* swap = nullptr;
-    bool ok = EnsureDevicesFor(device11.Get());
-    if (ok)
+    FgSwapChain* swap = new FgSwapChain(device11.Get(), factory, window, desc, fullscreen);
+    bool wanted = gFgWanted.load() && !gFgBroken;
+    if (!wanted && !swap->FlipModel())
     {
-        swap = new FgSwapChain(device11.Get(), factory, window);
-        gFgSwap = swap;   // FgOwnsDevice from here: nothing rebuilds the device under AMD's queue
-        ok = swap->Create(desc, fullscreen);
-    }
-    gFgInsideCreate--;
-
-    if (!ok)
-    {
-        // AMD's real swap chain must be gone before the game makes its own for the same window
-        if (swap)
-            swap->Release();
-        gFgSwap  = nullptr;
-        gFgState = FG_FAILED;
-        Log("[FSR4] frame generation: could not take over the game's swap chain - the game presents as usual");
+        delete swap;
+        Log("[FSR4] frame generation: the game does not present with the flip model - it can only be switched on before the game starts");
         return nullptr;
     }
-    gFgState = FG_ACTIVE;
-    Log("[FSR4] frame generation: the game's swap chain (%ux%u, format %d, %u buffers, flags 0x%X) presents through AMD's frame generation",
-        swap->width, swap->height, (int)swap->format, desc.BufferCount, desc.Flags);
+    bool generating = wanted && swap->TakeOver();
+    if (!generating && FAILED(swap->CreateGameChain()))
+    {
+        swap->Release();
+        ComPtr<ID3D11DeviceContext> immediate;
+        device11->GetImmediateContext(&immediate);
+        immediate->Flush();   // frees the window for the game's own call, which also says what is wrong
+        gFgState = FG_FAILED;
+        return nullptr;
+    }
+    gFgGame  = swap;
+    gFgState = generating ? FG_ACTIVE : wanted ? FG_FAILED : FG_OFF;
+    if (generating)
+        Log("[FSR4] frame generation: the game's swap chain (%ux%u, format %d, %u buffers, flags 0x%X) presents through AMD's frame generation",
+            swap->width, swap->height, (int)swap->format, desc.BufferCount, desc.Flags);
+    else if (wanted)
+        Log("[FSR4] frame generation: could not take over the game's swap chain - the game presents as usual");
+    else
+        LogV("[FSR4] frame generation: off, ready to be switched on");
     return swap;
 }
 
@@ -824,27 +1184,18 @@ static void __stdcall OnFgHudlessEvent(int)
 }
 
 // ---------------------------------------------------------------- exports
-// From the BepInEx preloader, before Unity makes its window's swap chain. Returns an FgStateCode.
-FSR4_EXPORT int Fsr4FgInstall(const wchar_t* ffxDllDir)
+// From the BepInEx preloader, before Unity makes its window's swap chain. startNow 0 = the game keeps its own swap chain
+// until frame generation is switched on. Returns an FgStateCode.
+FSR4_EXPORT int Fsr4FgInstall(const wchar_t* ffxDllDir, int startNow)
 {
     std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
     if (gFgState.load() != FG_NOT_INSTALLED)
         return gFgState.load();
-    gFgState = FG_FAILED;
-
-    if (!LoadFfxLibrary(ffxDllDir) || !pfnConfigure)
-    {
-        Log("[FSR4] frame generation: AMD's FidelityFX loader did not load - not installed");
+    gFgState  = FG_FAILED;
+    gFgDir    = ffxDllDir;
+    gFgWanted = startNow != 0;
+    if (startNow && !FgLoadLibraries())
         return FG_FAILED;
-    }
-    // Preloaded so the loader's by-name lookup finds it (only frame generation needs it)
-    std::wstring frameGenPath = gFfxDir + L"\\amd_fidelityfx_framegeneration_dx12.dll";
-    gFrameGenModule = LoadLibraryExW(frameGenPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!gFrameGenModule)
-    {
-        Log("[FSR4] frame generation: amd_fidelityfx_framegeneration_dx12.dll missing from the native folder - not installed");
-        return FG_FAILED;
-    }
 
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
@@ -868,13 +1219,20 @@ FSR4_EXPORT int Fsr4FgInstall(const wchar_t* ffxDllDir)
     VirtualProtect(first, span, oldProtect, &oldProtect);
 
     gFgState = FG_WAITING;
-    Log("[FSR4] frame generation: installed, waiting for the game's swap chain");
+    LogV("[FSR4] frame generation: installed, waiting for the game's swap chain");
     return FG_WAITING;
 }
 
 FSR4_EXPORT int Fsr4FgGetState()
 {
     return gFgState.load();
+}
+
+// 1 = frame generation was switched on or off, and the next resize of the game's swap chain carries it out
+FSR4_EXPORT int Fsr4FgResizeNeeded()
+{
+    std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
+    return gFgGame && gFgGame->SwitchNeeded() ? 1 : 0;
 }
 
 // The game's swap chain while frame generation owns it (one reference for the caller), else null. For HDRSix: the
@@ -888,10 +1246,15 @@ FSR4_EXPORT IDXGISwapChain* Fsr4FgGetSwapChain()
     return gFgSwap;
 }
 
-// enabled 0 = present without generated frames; debugFlags = FfxApiDispatchFramegenerationFlags
+// enabled 0 = no generated frames (see Fsr4FgResizeNeeded); debugFlags = FfxApiDispatchFramegenerationFlags
 FSR4_EXPORT void Fsr4FgSetOptions(int enabled, int asyncCompute, int uiProtection, int debugFlags)
 {
-    gFgWanted.store(enabled != 0);
+    bool wasWanted = gFgWanted.exchange(enabled != 0);
+    if (enabled && !wasWanted && gFgState.load() == FG_OFF && FgHdrSixLoaded())
+        Log("[FSR4] frame generation: with HDRSix it can only be switched on before the game starts");
+    int failed = FG_FAILED;
+    if (!enabled && gFgGame)
+        gFgState.compare_exchange_strong(failed, FG_OFF);   // switched on again, it is tried again
     gFgAsync.store(asyncCompute != 0);
     gFgUiProtection.store(uiProtection != 0);
     gFgDebugFlags.store(debugFlags);

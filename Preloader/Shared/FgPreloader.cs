@@ -16,8 +16,9 @@ using BepInEx.Logging;
 namespace FSR4Bridge.Preloader
 {
     // AMD's frame generation has to own the game window's swap chain, which Unity creates before any plugin loads.
-    // BepInEx runs preloader patchers before that, so when frame generation is on in FSR4
-    // Bridge's config this loads FSR4Native.dll and lets it hook the swap chain's creation. It patches no assembly.
+    // BepInEx runs preloader patchers before that, so this loads FSR4Native.dll and lets it hook the swap chain's creation.
+    // While frame generation is off in FSR4 Bridge's config the game keeps its own swap chain, and can switch later.
+    // It patches no assembly.
     public partial class FgPreloader
     {
         // FSR4 Bridge's config, read as text: BepInEx binds it only when the plugin loads. Keep in step with Fsr4Config.
@@ -36,7 +37,7 @@ namespace FSR4Bridge.Preloader
         private static extern IntPtr GetProcAddress(IntPtr module, string name);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
-        private delegate int InstallFunction(string ffxDllDir);
+        private delegate int InstallFunction(string ffxDllDir, int startNow);
 
         private static void Start(ManualLogSource log)
         {
@@ -53,19 +54,14 @@ namespace FSR4Bridge.Preloader
         private static void Run(ManualLogSource log)
         {
             Dictionary<string, string> config = ReadConfig(Path.Combine(Paths.ConfigPath, ConfigFileName));
-            if (!IsOn(config, FrameGenerationSection, FrameGenerationKey, false))
-                return;   // off (the default): nothing is loaded, the game starts as without frame generation
-            if (!IsOn(config, Fsr4Section, Fsr4Key, true))
-            {
-                log.LogInfo("Frame generation is on but Enable FSR4 is off: not started (it works from FSR4's inputs).");
-                return;
-            }
+            bool startNow = IsOn(config, FrameGenerationSection, FrameGenerationKey, false) && IsOn(config, Fsr4Section, Fsr4Key, true);
             string commandLine = Environment.CommandLine.ToLowerInvariant();
             if (commandLine.Contains("-batchmode") || commandLine.Contains("-nographics"))
                 return;
             if (PluginInstalled("SPT-VR.dll"))
             {
-                log.LogInfo("SPT-VR is installed: frame generation stays off (flatscreen only).");
+                if (startNow)
+                    log.LogInfo("SPT-VR is installed: frame generation stays off (flatscreen only).");
                 return;
             }
 
@@ -88,9 +84,10 @@ namespace FSR4Bridge.Preloader
                 return;
             }
             var installFunction = (InstallFunction)Marshal.GetDelegateForFunctionPointer(install, typeof(InstallFunction));
-            int state = installFunction(nativeDir);
+            int state = installFunction(nativeDir, startNow ? 1 : 0);
             if (state == FG_WAITING)
-                log.LogInfo("Frame generation installed: it takes over the game's swap chain when the window opens.");
+                log.LogInfo(startNow ? "Frame generation installed: it takes over the game's swap chain when the window opens."
+                                     : "Frame generation is off. It can be switched on in the game.");
             else
                 log.LogWarning($"Frame generation could not be installed (state {state}): FSR4 Bridge's log says why.");
         }

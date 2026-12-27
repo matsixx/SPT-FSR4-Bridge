@@ -37,6 +37,7 @@
 #include <wrl/client.h>
 #include <DirectXPackedVector.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
