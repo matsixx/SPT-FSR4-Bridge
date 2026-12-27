@@ -1,39 +1,31 @@
+// FSR4 Bridge - AMD FSR4 for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System;
-using System.IO;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.PostProcessing;
 
 namespace FSR4Bridge.Source
 {
-    internal static class Fsr4Bridge
+    // 4.1: the frame as SSAAImpl.TryRenderFSR3 gives it, flatscreen and SPT-VR.
+    internal static partial class Fsr4Bridge
     {
-        private const string DLL = "FSR4Native";
-
-        // ---- context flag bits (mirror Fsr4Flags in the native side) --------------------------
-        private const int FSR4F_HDR            = 1 << 0;
-        private const int FSR4F_DEPTH_INVERTED = 1 << 1;
-        private const int FSR4F_DEPTH_INFINITE = 1 << 2;
-        private const int FSR4F_AUTO_EXPOSURE  = 1 << 3;
-        private const int FSR4F_DEBUG_CHECKING = 1 << 4;
-        private const int FSR4F_DYNAMIC_RES    = 1 << 5;
-        private const int FSR4F_PREFER_FSR4    = 1 << 6;
-        private const int FSR4F_RESET          = 1 << 7;
-        private const int FSR4F_MV_JITTER_CANCEL = 1 << 8;
-        private const int FSR4F_REACTIVE       = 1 << 9;
-        private const int FSR4F_MODEL_FIX      = 1 << 10;
-        private const int FSR4F_OPTIC          = 1 << 11;
-
-        private static bool _triedInit;
-        private static bool _initOk;
-        private static bool _permaFail;
-        private const int FSR4_DEVICE_LOST = 9;   // recoverable status (native rebuilds its device + retries)
-        private static int _deviceLostRetries;
-        private static IntPtr _renderEventFunc = IntPtr.Zero;
+        // OFXR-Bridge frame generation: the native side hands each headset eye's motion vectors and depth to OFXR (through
+        // the NGX stand-in it loads only while OFXR is running). HeadsetImage needs an event at the end of the eye's camera,
+        // when its final image is the bound render target.
+        private static IntPtr _ofxrEventFunc = IntPtr.Zero;
+        private static CommandBuffer _ofxrCmd;
+        private static Camera _ofxrCam;
+        private static int _ofxrModeSent = -1;
+        private static int _ofxrFlipSent = -1;
 
         public static bool SptVrPresent;
 
@@ -57,13 +49,6 @@ namespace FSR4Bridge.Source
         private static readonly CommandBuffer[] _eventCmds = new CommandBuffer[8];
         private static int _lastRenderEyeFrame = -1;
 
-        // Main-thread cost profiler (Debug Log only). RenderEye runs on the MAIN thread; its
-        // historical dominant cost (GetNativeTexturePtr render-thread syncs) was invisible to the
-        // native render-thread phase profiler, so this bucket is the one that shows it.
-        private static readonly System.Diagnostics.Stopwatch _mainSw = new System.Diagnostics.Stopwatch();
-        private static double _mainAccumMs;
-        private static int _mainSamples;
-
         // Reactive-mask capture: two CommandBuffers bracket the forward-transparent pass, the same way the
         // game's FSR3 wrapper does it — opaque-only color at BeforeForwardAlpha, color right after the
         // transparents at AfterForwardAlpha. The native reactive-mask generator compares the two.
@@ -78,115 +63,32 @@ namespace FSR4Bridge.Source
         private static Camera _dmCam;
         private static RenderTexture _dmDepthBound, _dmMotionBound;
         private static bool _loggedDepthSizeMismatch;
-        private static bool _loggedActiveProvider;
-        private static int _debugLogsLeft = 8;
-        private static bool _prevDebugLog;
-        private static string _activeProviderStr = "FSR";
-        private static int _lastRW, _lastRH, _lastOW, _lastOH;
-        private static float _lastResLogTime = -999f;
 
         private static readonly int _camDepthTexId  = Shader.PropertyToID("_CameraDepthTexture");
         private static readonly int _camMotionTexId = Shader.PropertyToID("_CameraMotionVectorsTexture");
 
-        // -------------------------------------------------------------------------------------------
-        // P/Invoke surface (matches native FSR4Bridge.cpp exports)
-        // -------------------------------------------------------------------------------------------
-        [DllImport(DLL, CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int Fsr4Init(string ffxDllDir);
+        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void Fsr4SetOfxrGuides(int mode);
 
         [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void Fsr4SetEyeFrameParams(
-            int eye, int slot,
-            IntPtr colorTex, IntPtr depthTex, IntPtr mvecTex, IntPtr outTex, IntPtr opaqueTex, IntPtr afterAlphaTex,
-            int renderW, int renderH, int outW, int outH,
-            float jitterX, float jitterY, float mvScaleX, float mvScaleY,
-            float camNear, float camFar, float fovY,
-            float dtMs, float sharpness, int flags);
+        private static extern IntPtr Fsr4GetOfxrEventFunc();
 
         [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr Fsr4GetRenderEventFunc();
+        private static extern void Fsr4SetOfxrMotionFlip(int flags);
 
-        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int Fsr4GetStatus();
+        static partial void OnNativeLoaded() => _ofxrEventFunc = Fsr4GetOfxrEventFunc();
 
-        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int Fsr4IsFsr4Active();
-
-        // byte[] instead of StringBuilder: StringBuilder marshaling allocates a native buffer and
-        // copies both ways on EVERY call; a byte[] pins in place (zero allocation). Same char* ABI.
-        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int Fsr4GetActiveVersion(byte[] buf, int cap);
-
-        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int Fsr4PopLogLine(byte[] buf, int cap);
-
-        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void Fsr4InvalidateContexts();
-
-        [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void Fsr4SetVerbose(int on);
-
-        [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr LoadLibrary(string path);
-
-        // -------------------------------------------------------------------------------------------
-        private static bool TryInit()
+        // Don't leave the capture blits running once we stop rendering
+        static partial void StopCaptures()
         {
-            if (_triedInit)
-                return _initOk;
-            _triedInit = true;
-
-            try
-            {
-                string modDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-                string nativeDir = Path.Combine(modDir, "native");
-                string nativePath = Path.Combine(nativeDir, DLL + ".dll");
-
-                if (!File.Exists(nativePath))
-                {
-                    Plugin.MyLog.LogWarning($"[FSR4] {DLL}.dll not found at {nativePath} — FSR4 unavailable.");
-                    return false;
-                }
-
-                if (LoadLibrary(nativePath) == IntPtr.Zero)
-                {
-                    Plugin.MyLog.LogError($"[FSR4] LoadLibrary failed for {nativePath} (err {Marshal.GetLastWin32Error()})");
-                    return false;
-                }
-
-                Fsr4SetVerbose(Fsr4Config.DebugLog.Value ? 1 : 0);   // route native spam through Debug Log (off by default)
-                int rc = Fsr4Init(nativeDir);
-                DrainLog();
-                if (rc != 0)
-                {
-                    Plugin.MyLog.LogWarning($"[FSR4] native init returned {rc} — FSR4 unavailable.");
-                    return false;
-                }
-
-                _renderEventFunc = Fsr4GetRenderEventFunc();
-                _initOk = _renderEventFunc != IntPtr.Zero;
-                if (_initOk)
-                    Plugin.MyLog.LogInfo("[FSR4] native bridge loaded.");
-                return _initOk;
-            }
-            catch (Exception ex)
-            {
-                Plugin.MyLog.LogError($"[FSR4] init exception: {ex}");
-                return false;
-            }
+            DetachReactiveCapture();
+            DetachDepthCapture();
         }
 
-        public static void InvalidateContexts()
+        private static void ForgetFrame()
         {
-            _permaFail = false;
-            DetachReactiveCapture();               // don't leave the capture blits running while off
-            DetachDepthCapture();
+            StopCaptures();
             _destRT[0] = _destRT[1] = null;        // refetch destination ptr on next use
-            if (_initOk)
-            {
-                try { Fsr4InvalidateContexts(); } catch { }
-                DrainLog();
-            }
         }
 
         public static void IdleTick()
@@ -195,7 +97,10 @@ namespace FSR4Bridge.Source
             {
                 if (_captureCam != null) DetachReactiveCapture();
                 if (_dmCam != null) DetachDepthCapture();
+                if (_fgHudlessCam != null) AttachFgHudless(null);
             }
+            if (_initOk)
+                SendFgOptions();   // switching frame generation off works in menus too
         }
 
         // Called from Fsr4RenderPatch in place of the game's FSR3 wrapper.
@@ -212,37 +117,8 @@ namespace FSR4Bridge.Source
             if (_permaFail || !TryInit())
                 return false;
 
-            // Status reflects the previous frame's async result — any hard error falls back to the
-            // game's shader FSR3 for the session so we never leave a broken frame up.
-            int st = GetStatusSafe();
-            if (st == FSR4_DEVICE_LOST)
-            {
-                // Recoverable: D3D12 device was removed by a renderer refresh (SteamVR dashboard lowers
-                // the game's res in the background). KEEP calling so the native rebuilds it on the next
-                // dispatch — usually one glitch frame, then it recovers. Give up only if it never comes back.
-                if (++_deviceLostRetries > 30)
-                {
-                    _permaFail = true;
-                    DetachReactiveCapture();   // stop paying the capture blits once we stop rendering
-                    DetachDepthCapture();
-                    Plugin.MyLog.LogWarning("[FSR4] D3D12 device kept getting lost — falling back to in-engine FSR3 for this session.");
-                    DrainLog();
-                    return false;
-                }
-            }
-            else
-            {
-                _deviceLostRetries = 0;
-                if (st >= 2)
-                {
-                    _permaFail = true;
-                    DetachReactiveCapture();   // stop paying the capture blits once we stop rendering
-                    DetachDepthCapture();
-                    Plugin.MyLog.LogWarning($"[FSR4] native status {st} — falling back to in-engine FSR3 for this session.");
-                    DrainLog();
-                    return false;
-                }
-            }
+            if (!NativeReady(true, out int st))
+                return false;
 
             bool vr = SptVrPresent;
             bool record = externalCommandBuffer != null;
@@ -345,26 +221,23 @@ namespace FSR4Bridge.Source
                 {
                     // Globals path, and the bootstrap for the frame the CB above is (re)recorded on — it is
                     // attached before image effects, so it has not run yet when we get here that frame.
-                    UnityEngine.Graphics.Blit(camDepth,  _depthRT[eye]);
-                    UnityEngine.Graphics.Blit(camMotion, _motionRT[eye]);
+                    // VR: SPT-VR's mask cleaner copies instead when the hidden-area mask is on (masked pixels =
+                    // far depth + zero motion, so the mask's 1 cm depth and its parallax never reach FSR4).
+                    if (!vr || !CopyMaskClean(camDepth, camMotion, _depthRT[eye], _motionRT[eye]))
+                    {
+                        UnityEngine.Graphics.Blit(camDepth,  _depthRT[eye]);
+                        UnityEngine.Graphics.Blit(camMotion, _motionRT[eye]);
+                    }
                 }
             }
 
-            // Vertical FOV from the projection matrix (m11 = 1/tan(fovY/2)); near/far from the camera.
-            Matrix4x4 proj = cam.projectionMatrix;
-            float m11 = Mathf.Abs(proj.m11) < 1e-6f ? 1f : proj.m11;
-            float fovY = 2f * Mathf.Atan(1f / m11);
-            float camNear = cam.nearClipPlane;
-            float camFar  = cam.farClipPlane;
+            ReadCamera(cam, out float fovY, out float camNear, out float camFar);
 
-            // FSR takes the NEGATED game jitter: the game's own FSR3Wrapper feeds -jitterPixelSpace, and SPT-VR's
-            // stereo FSR3 feeds -CurrentJitter. The flip toggles A/B each axis against that.
-            float jScale = Fsr4Config.JitterScale.Value;
+            // SPT-VR zeroes the game's jitter and has its own.
             Vector2 gameJitter = TemporalAntialiasing.jitterPixelSpace;
             Vector2 vrJitter = vr ? GetVrJitter() : Vector2.zero;
             Vector2 jitter = vr && !Fsr4Config.VrUseGameJitter.Value ? vrJitter : gameJitter;
-            float jitterX = -jitter.x * jScale * (Fsr4Config.FlipJitterX.Value ? -1f : 1f);
-            float jitterY = -jitter.y * jScale * (Fsr4Config.FlipJitterY.Value ? -1f : 1f);
+            FedJitter(jitter, out float jitterX, out float jitterY);
 
             // MV scale: final scale must be {-1,-1} (the game's FSR3 convention); the native ffx-api
             // divides by the MV target size, so pre-multiply by renderSize.
@@ -373,16 +246,10 @@ namespace FSR4Bridge.Source
 
             float dtMs = Time.deltaTime * 1000f;
 
-            // Depth is reversed-Z + auto-exposure on. Dynamic resolution is VR-only: it keeps one context alive
-            // across the SteamVR dashboard's render-size changes, but it also makes FSR4 pick its generalist DRS
-            // model (the native model fix remaps that). Flatscreen gets a context sized to the real render res,
-            // rebuilt on quality changes, so FSR4 selects the model for the actual ratio.
-            int flags = FSR4F_DEPTH_INVERTED | FSR4F_AUTO_EXPOSURE | FSR4F_MODEL_FIX;
-            if (vr)                                          flags |= FSR4F_DYNAMIC_RES;
-            if (Fsr4Config.DepthInfinite.Value)              flags |= FSR4F_DEPTH_INFINITE;
-            if (IsHdrFormat(source.format))                  flags |= FSR4F_HDR;
-            if (Fsr4Config.Upscaler.Value == EUpscaler.FSR4) flags |= FSR4F_PREFER_FSR4;
-            if (Fsr4Config.MvJitterCancel.Value)             flags |= FSR4F_MV_JITTER_CANCEL;
+            // Dynamic resolution is VR-only: it keeps one context alive across the SteamVR dashboard's render-size changes,
+            // but it also makes FSR4 pick its generalist DRS model (the native model fix remaps that).
+            int flags = ContextFlags(source.format);
+            if (vr) flags |= FSR4F_DYNAMIC_RES;
 
             // Reactive mask (flatscreen + VR). One pair of capture RTs is fine in VR MultiPass: the eyes render
             // sequentially, so each eye's render event copies them before the next eye's pass overwrites them.
@@ -405,7 +272,27 @@ namespace FSR4Bridge.Source
                 DetachReactiveCapture();
             }
 
+            // OFXR-Bridge's frame generation: VR's headset eyes only (the native side does nothing while OFXR isn't loaded)
+            int ofxrMode = vr ? (int)Fsr4Config.OfxrGuides.Value : 0;
+            if (ofxrMode != _ofxrModeSent)
+            {
+                Fsr4SetOfxrGuides(ofxrMode);
+                _ofxrModeSent = ofxrMode;
+            }
+            int ofxrFlip = (Fsr4Config.OfxrFlipMotionX.Value ? 1 : 0) | (Fsr4Config.OfxrFlipMotionY.Value ? 2 : 0);
+            if (ofxrFlip != _ofxrFlipSent)
+            {
+                Fsr4SetOfxrMotionFlip(ofxrFlip);
+                _ofxrFlipSent = ofxrFlip;
+            }
+            if (ofxrMode != 0 && cam.stereoEnabled)
+                flags |= FSR4F_OFXR_EYE;
+            if (cam.stereoEnabled || ofxrMode != (int)EOfxrGuides.HeadsetImage)
+                AttachOfxrEvent(ofxrMode == (int)EOfxrGuides.HeadsetImage && cam.stereoEnabled ? cam : null);
+
             int slot = Time.frameCount & 3;
+
+            if (!vr) flags |= PrepareFrameGeneration(cam, slot, dbg);
 
             Fsr4SetEyeFrameParams(
                 eye, slot,
@@ -433,16 +320,8 @@ namespace FSR4Bridge.Source
                 UnityEngine.Graphics.ExecuteCommandBuffer(cmd);
             }
 
-            // Debug Log toggles both the managed per-frame diagnostics AND the native per-texture spam.
-            if (dbg != _prevDebugLog)
+            if (FollowDebugLog(dbg))
             {
-                if (dbg) _debugLogsLeft = 8;
-                Fsr4SetVerbose(dbg ? 1 : 0);
-                _prevDebugLog = dbg;
-            }
-            if (dbg && _debugLogsLeft > 0 && (Time.frameCount % 89 == 0))
-            {
-                _debugLogsLeft--;
                 Plugin.MyLog.LogInfo(
                     $"[FSR4] {(vr ? "VR eye" + eye : "flat")} render {renderW}x{renderH}->{outW}x{outH} " +
                     $"fed=({jitterX:F3},{jitterY:F3}) vrJitter=({vrJitter.x:F3},{vrJitter.y:F3}) " +
@@ -451,39 +330,7 @@ namespace FSR4Bridge.Source
                     (vr ? $" | JITTER-MAG: assumed={GetVrAssumedRenderWidth()}x{GetVrAssumedRenderHeight()} vs actual={renderW}x{renderH}" : ""));
             }
 
-            DrainLog();
-            if (!_loggedActiveProvider)
-            {
-                int n = Fsr4GetActiveVersion(_logBuf, _logBuf.Length);
-                if (n > 0 && _logBuf[0] != (byte)'n')   // "none" until the first context creates
-                {
-                    _activeProviderStr = (Fsr4IsFsr4Active() == 1 ? "FSR4 " : "FSR ") + Encoding.UTF8.GetString(_logBuf, 0, n);
-                    Plugin.MyLog.LogInfo($"[FSR4] active — {_activeProviderStr}");
-                    _loggedActiveProvider = true;
-                }
-            }
-
-            // One clean line whenever the resolution changes (quality change / Native AA toggle), throttled
-            // (1s) so a transient render-size flip-flop can't spam.
-            if ((renderW != _lastRW || renderH != _lastRH || outW != _lastOW || outH != _lastOH)
-                && Time.realtimeSinceStartup - _lastResLogTime > 1f)
-            {
-                _lastRW = renderW; _lastRH = renderH; _lastOW = outW; _lastOH = outH;
-                _lastResLogTime = Time.realtimeSinceStartup;
-                Plugin.MyLog.LogInfo($"[FSR4] {_activeProviderStr}{(vr ? " (VR)" : "")} — render {renderW}x{renderH} -> {outW}x{outH}");
-            }
-
-            if (dbg)
-            {
-                _mainSw.Stop();
-                _mainAccumMs += _mainSw.Elapsed.TotalMilliseconds;
-                if (++_mainSamples >= 300)
-                {
-                    Plugin.MyLog.LogInfo($"[FSR4] main-thread RenderEye avg over {_mainSamples} calls: {_mainAccumMs / _mainSamples:F3} ms");
-                    _mainAccumMs = 0.0;
-                    _mainSamples = 0;
-                }
-            }
+            Report(renderW, renderH, outW, outH, vr ? " (VR)" : "", dbg);
             return true;
         }
 
@@ -491,6 +338,26 @@ namespace FSR4Bridge.Source
         private static Vector2 GetVrJitter()
         {
             return TarkovVR.Patches.Upscalers.VRJitterComponent.CurrentJitter;
+        }
+
+        // An older SPT-VR without the cleaner throws MissingMethodException here: plain copies from then on.
+        private static bool _maskCleanMissing;
+        private static bool CopyMaskClean(Texture depth, Texture motion, RenderTexture depthDst, RenderTexture motionDst)
+        {
+            if (_maskCleanMissing) return false;
+            try { return CopyMaskCleanTyped(depth, motion, depthDst, motionDst); }
+            catch (Exception e) when (e is MissingMethodException || e is TypeLoadException)
+            {
+                _maskCleanMissing = true;
+                Plugin.MyLog.LogInfo("[FSR4] this SPT-VR has no FSR mask cleaner - depth/motion copied as is.");
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool CopyMaskCleanTyped(Texture depth, Texture motion, RenderTexture depthDst, RenderTexture motionDst)
+        {
+            return TarkovVR.Source.Graphics.FsrMaskClean.CopyClean(depth, motion, depthDst, motionDst);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -505,7 +372,6 @@ namespace FSR4Bridge.Source
             return TarkovVR.Patches.Upscalers.VRJitterComponent.LastScaledHeight;
         }
 
-        // -------------------------------------------------------------------------------------------
         // Attach (once) the two reactive-mask captures: opaque-only color at BeforeForwardAlpha, and the color
         // after forward transparents at AfterForwardAlpha. The after-alpha source is the RT the game hands
         // SSAAImpl.SetAfterTransparentRT (WindowsManager's), else the camera target — exactly what the game's
@@ -588,58 +454,24 @@ namespace FSR4Bridge.Source
             _dmDepthBound = _dmMotionBound = null;
         }
 
-        private static bool NeedsRecreate(RenderTexture rt, int w, int h, RenderTextureFormat fmt)
+        // The OFXR guides event at the end of the VR camera (null = none). AfterEverything = after its image effects and the
+        // final draw into the headset image, once per eye.
+        private static void AttachOfxrEvent(Camera wanted)
         {
-            return rt == null || rt.width != w || rt.height != h || rt.format != fmt || !rt.IsCreated();
-        }
-
-        private static void EnsureCopyRT(ref RenderTexture rt, ref IntPtr ptr, int w, int h, RenderTextureFormat fmt, string baseName, int eye)
-        {
-            if (!NeedsRecreate(rt, w, h, fmt))
+            if (wanted == _ofxrCam)
                 return;
-            if (rt != null)
+            if (_ofxrCam != null && _ofxrCmd != null)
+                _ofxrCam.RemoveCommandBuffer(CameraEvent.AfterEverything, _ofxrCmd);
+            _ofxrCam = null;
+            if (wanted == null || _ofxrEventFunc == IntPtr.Zero)
+                return;
+            if (_ofxrCmd == null)
             {
-                if (rt.IsCreated()) rt.Release();
-                UnityEngine.Object.Destroy(rt);
+                _ofxrCmd = new CommandBuffer { name = "FSR4 OFXR guides" };
+                _ofxrCmd.IssuePluginEvent(_ofxrEventFunc, 0);
             }
-            rt = new RenderTexture(w, h, 0, fmt, RenderTextureReadWrite.Linear)
-            {
-                name = eye >= 0 ? baseName + eye : baseName,
-                filterMode = FilterMode.Point,
-                useMipMap = false,
-                autoGenerateMips = false,
-                anisoLevel = 0,
-            };
-            rt.Create();
-            ptr = rt.GetNativeTexturePtr();   // the one render-thread sync, at (re)create only
-        }
-
-        private static bool IsHdrFormat(RenderTextureFormat fmt)
-        {
-            return fmt == RenderTextureFormat.ARGBHalf
-                || fmt == RenderTextureFormat.ARGBFloat
-                || fmt == RenderTextureFormat.RGB111110Float
-                || fmt == RenderTextureFormat.DefaultHDR;
-        }
-
-        private static int GetStatusSafe()
-        {
-            try { return Fsr4GetStatus(); } catch { return 1; }
-        }
-
-        // Reused buffer: this runs every frame, and the old per-call StringBuilder(1024) + its
-        // marshaling copies were steady Mono GC churn even with zero pending lines.
-        private static readonly byte[] _logBuf = new byte[1024];
-
-        private static void DrainLog()
-        {
-            try
-            {
-                int n, guard = 0;
-                while ((n = Fsr4PopLogLine(_logBuf, _logBuf.Length)) > 0 && guard++ < 64)
-                    Plugin.MyLog.LogInfo(Encoding.UTF8.GetString(_logBuf, 0, n));
-            }
-            catch { }
+            wanted.AddCommandBuffer(CameraEvent.AfterEverything, _ofxrCmd);
+            _ofxrCam = wanted;
         }
     }
 }

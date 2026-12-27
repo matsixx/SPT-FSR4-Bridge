@@ -1,0 +1,11 @@
+<Project>
+
+  <!-- The preloader is an assembly of its own, with the mod's version and build settings. -->
+  <PropertyGroup>
+    <AssemblyName>FSR4Bridge.Preloader</AssemblyName>
+    <SharedFolder>$(MSBuildThisFileDirectory)Shared</SharedFolder>
+  </PropertyGroup>
+
+  <Import Project="..\Directory.Build.props" />
+
+</Project>

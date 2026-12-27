@@ -1,0 +1,68 @@
+<Project>
+
+  <!-- For all four projects: the mod and its preloader, each for SPT41 and SPT50. The version numbers stand only here: SPT 5.0 has its own major version. -->
+  <PropertyGroup>
+    <ModVersion>2.0.0</ModVersion>
+    <ModVersion Condition="$(MSBuildProjectDirectory.EndsWith('SPT41'))">1.1.1</ModVersion>
+    <AssemblyName Condition="'$(AssemblyName)' == ''">FSR4Bridge</AssemblyName>
+    <SharedFolder Condition="'$(SharedFolder)' == ''">$(MSBuildThisFileDirectory)Shared</SharedFolder>
+    <RootNamespace>$(AssemblyName)</RootNamespace>
+    <AssemblyVersion>$(ModVersion)</AssemblyVersion>
+    <FileVersion>$(ModVersion)</FileVersion>
+    <Version>$(ModVersion)</Version>
+    <Authors>matsix</Authors>
+    <Copyright>Copyright (C) 2026 matsix. Licensed under the GNU GPL v3.</Copyright>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <Optimize>true</Optimize>
+    <DebugType>pdbonly</DebugType>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <!-- true copies the DLLs into the game after the build -->
+    <DeployMod>false</DeployMod>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(SharedFolder)\**\*.cs" LinkBase="Shared" />
+  </ItemGroup>
+
+  <!-- ModVersion.Text for the plugin attribute -->
+  <Target Name="WriteModVersion" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <ModVersionFile>$(IntermediateOutputPath)ModVersion.cs</ModVersionFile>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(ModVersionFile)" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="namespace $(RootNamespace) { internal static class ModVersion { public const string Text = &quot;$(ModVersion)&quot;%3B } }" />
+    <ItemGroup>
+      <Compile Include="$(ModVersionFile)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- The mod with its native bridge and AMD's DLLs. native\build.bat builds the native part. -->
+  <Target Name="DeployToGame" AfterTargets="Build"
+          Condition="'$(DeployMod)' == 'true' And '$(AssemblyName)' == 'FSR4Bridge' And Exists('$(GameFolder)\BepInEx\plugins\FSR4Bridge')">
+    <PropertyGroup>
+      <ModFolder>$(GameFolder)\BepInEx\plugins\FSR4Bridge</ModFolder>
+      <NativeFolder>$(MSBuildThisFileDirectory)native</NativeFolder>
+    </PropertyGroup>
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModFolder)" />
+    <Copy SourceFiles="$(NativeFolder)\build\FSR4Native.dll;$(NativeFolder)\runtime\amd_fidelityfx_loader_dx12.dll;$(NativeFolder)\runtime\amd_fidelityfx_upscaler_dx12.dll;$(NativeFolder)\runtime\amd_fidelityfx_framegeneration_dx12.dll;$(NativeFolder)\runtime\dxil.dll"
+          DestinationFolder="$(ModFolder)\native" SkipUnchangedFiles="true" />
+    <!-- Agility SDK runtime in its own subfolder: FSR4 4.1.1 needs SM 6.6 from it. -->
+    <Copy SourceFiles="$(NativeFolder)\runtime\D3D12\D3D12Core.dll" DestinationFolder="$(ModFolder)\native\D3D12" SkipUnchangedFiles="true" />
+    <!-- The NGX stand-in for OFXR-Bridge: SPT-VR on 4.1 -->
+    <Copy SourceFiles="$(NativeFolder)\build\ofxr\_nvngx.dll" DestinationFolder="$(ModFolder)\native\ofxr" SkipUnchangedFiles="true"
+          Condition="$(MSBuildProjectDirectory.EndsWith('SPT41'))" />
+    <Message Importance="high" Text="==&gt; FSR4 Bridge deployed to $(ModFolder)" />
+  </Target>
+
+  <!-- Frame generation's preloader: it has to run before the game's window exists. -->
+  <Target Name="DeployPreloader" AfterTargets="Build"
+          Condition="'$(DeployMod)' == 'true' And '$(AssemblyName)' == 'FSR4Bridge.Preloader' And Exists('$(GameFolder)\BepInEx\plugins\FSR4Bridge')">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameFolder)\BepInEx\patchers" />
+    <Message Importance="high" Text="==&gt; FSR4Bridge.Preloader.dll deployed to $(GameFolder)\BepInEx\patchers" />
+  </Target>
+
+</Project>

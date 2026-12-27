@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- SPT 5.0 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <DefineConstants>$(DefineConstants);SPT50</DefineConstants>
+    <OutputPath>..\bin\$(Configuration)\SPT50\</OutputPath>
+    <GameFolder>F:\SPT5.0</GameFolder>
+    <LoaderFolder>$(GameFolder)\BepInEx\core</LoaderFolder>
+    <InteropFolder>$(GameFolder)\BepInEx\interop</InteropFolder>
+  </PropertyGroup>
+
+  <!-- References come from an SPT 5.0 install that was started once (BepInEx\interop is made on the first start). -->
+  <ItemGroup>
+    <Reference Include="$(LoaderFolder)\BepInEx.Core.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\BepInEx.Unity.IL2CPP.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\Il2CppInterop.Runtime.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\Il2CppInterop.Common.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\0Harmony.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\SemanticVersioning.dll" Private="false" />
+    <Reference Include="$(GameFolder)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Il2Cppmscorlib.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\RenderStack.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.CoreModule.dll" Private="false" />
+  </ItemGroup>
+
+</Project>

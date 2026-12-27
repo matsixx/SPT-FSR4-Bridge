@@ -1,17 +1,22 @@
+// FSR4 Bridge - AMD FSR4 for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using BepInEx;
 using BepInEx.Bootstrap;
-using BepInEx.Logging;
 using FSR4Bridge.Patches;
 using FSR4Bridge.Source;
 
 namespace FSR4Bridge
 {
     [BepInDependency("com.matsix.sptvr", BepInDependency.DependencyFlags.SoftDependency)]
-    [BepInPlugin("com.matsix.fsr4bridge", "FSR4 Bridge", "1.1.0")]
-    public class Plugin : BaseUnityPlugin
+    [BepInPlugin("com.matsix.fsr4bridge", "FSR4 Bridge", ModVersion.Text)]
+    public partial class Plugin : BaseUnityPlugin
     {
-        public static ManualLogSource MyLog;
-
         private void Awake()
         {
             MyLog = Logger;
@@ -24,17 +29,7 @@ namespace FSR4Bridge
             new Fsr4RenderPatch().Enable();
             new Fsr4AfterTransparentPatch().Enable();
             new Fsr4NativeAAPatch().Enable();
-
-            // Free the FFX contexts + VRAM when the user turns FSR4 off mid-session (they lazily
-            // rebuild if re-enabled; kept alive across renderer refreshes otherwise).
-            Fsr4Config.Enabled.SettingChanged += (_, __) =>
-            {
-                if (!Fsr4Config.Enabled.Value)
-                    Fsr4Bridge.InvalidateContexts();
-            };
-
-            // Apply Native AA live (the game only re-runs Switch on a quality-setting change otherwise).
-            Fsr4Config.NativeAA.SettingChanged += (_, __) => Fsr4NativeAAPatch.ReapplyOnToggle();
+            FollowSettings();
 
             MyLog.LogInfo("FSR4Bridge loaded — select an FSR mode in Graphics settings and toggle 'Enable FSR4' in the config.");
         }

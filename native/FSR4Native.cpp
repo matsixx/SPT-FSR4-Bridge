@@ -1,3 +1,13 @@
+// FSR4 Bridge - AMD FSR4 for Single Player Tarkov
+// Copyright (C) 2026 matsix
+// The FSR4 model-selection fix follows OptiScaler (GPL-3.0, copyright its contributors,
+// <https://github.com/optiscaler/OptiScaler>): see the createModel section below.
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 // SPTVR_FSR4.dll — native FSR4 bridge for SPT-VR.
 //
 // Tarkov/Unity runs D3D11; AMD's FSR4 (and the FSR 3.1.x providers in the same DLL) run on
@@ -13,17 +23,19 @@
 // FSR version selection: ffxQuery(GetVersions) enumerates the providers exposed by
 // amd_fidelityfx_loader_dx12/amd_fidelityfx_upscaler_dx12 (FSR4 shows up on RDNA4, and on RDNA3 via the
 // FSR 4.1+ INT8 model, when the driver ships amdxcffx64). We pick the highest major-4 version when
-// preferred, else the default provider (latest 3.1.x). This bridge is architecture-agnostic — the
-// INT8-vs-FP8 model choice happens inside the driver's provider — so the same code path works on any GPU.
+// preferred, else the default provider (latest 3.1.x). This bridge is architecture-agnostic: AMD's provider
+// picks the FP8 / INT8 / INT8 Lite model for the card, unless the player wants a lower one (ModelChoice.inl).
 //
 // Built against the MIT-licensed FidelityFX SDK 2.3.0 ffx-api headers (vendored under ffx/).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <psapi.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <DirectXPackedVector.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -38,6 +50,8 @@
 #include "ffx/api/include/ffx_api_types.h"
 #include "ffx/api/include/dx12/ffx_api_dx12.h"
 #include "ffx/upscalers/include/ffx_upscale.h"
+#include "ffx/framegeneration/include/ffx_framegeneration.h"
+#include "ffx/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -73,12 +87,16 @@ enum Fsr4Flags : int
     FSR4F_REACTIVE        = 1 << 9,  // opaque-only color supplied → auto-generate + feed a reactive mask
     FSR4F_MODEL_FIX       = 1 << 10, // force the ratio-appropriate FSR4 ML model (createModel hook)
     FSR4F_OPTIC           = 1 << 11, // optic/collimator on screen → lower reactive threshold (vanilla FSR3 does this)
+    FSR4F_OFXR_EYE        = 1 << 12, // a headset eye: its inputs go to OFXR-Bridge's frame generation too
+    FSR4F_FRAMEGEN        = 1 << 13, // the flatscreen eye: its inputs also go to AMD's frame generation (FrameGeneration.inl)
+    FSR4F_MODEL_SHIFT     = 14,      // two bits: the FSR4 model the player wants (Fsr4Model, ModelChoice.inl)
+    FSR4F_MODEL_MASK      = 3 << FSR4F_MODEL_SHIFT,
 };
 
 // Flags that only affect a single dispatch, never the ffx context. The stored eye.ctxFlags and the
 // needCtxRebuild comparison MUST both mask exactly this set — a bit masked in one place but not the other
 // makes them never match while it's set = context rebuild every frame.
-static const int kPerDispatchFlags = FSR4F_RESET | FSR4F_REACTIVE | FSR4F_OPTIC;
+static const int kPerDispatchFlags = FSR4F_RESET | FSR4F_REACTIVE | FSR4F_OPTIC | FSR4F_OFXR_EYE | FSR4F_FRAMEGEN;
 
 // ---------------------------------------------------------------- logging (drained by C# into BepInEx log)
 static std::mutex             gLogMutex;
@@ -147,6 +165,7 @@ static std::atomic<int>     gStatus{FSR4_NOT_INITIALIZED};
 
 static HMODULE      gLoaderModule   = nullptr;
 static HMODULE      gUpscalerModule = nullptr;   // preloaded so the loader's by-name resolution hits it
+static HMODULE      gFrameGenModule = nullptr;   // the same for frame generation (loaded by Fsr4FgInstall only)
 static HMODULE      gDxilModule     = nullptr;   // the Agility SDK's DXIL validator
 static std::wstring gFfxDir;                      // the native/ folder the DLLs live in
 static PfnFfxCreateContext  pfnCreateContext  = nullptr;
@@ -183,6 +202,11 @@ static void SafeFfxDestroyContext(ffxContext* ctx)
     __try { pfnDestroyContext(ctx, nullptr); }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
 }
+static ffxReturnCode_t SafeFfxConfigure(ffxContext* ctx, ffxConfigureDescHeader* desc)
+{
+    __try { return pfnConfigure(ctx, desc); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return FFX_SEH_CRASH; }
+}
 
 // ---------------------------------------------------------------------------------------------------
 // FSR4 model-selection fix.
@@ -193,8 +217,10 @@ static void SafeFfxDestroyContext(ffxContext* ctx)
 // (>= ~1.29x) sometimes get the NativeAA model, which wobbles. The public ffx-api doesn't expose model
 // selection, so we detour the provider's internal createModel(context, preset, model) — located by
 // signature in amdxcffx64 2.3.0 / amd_fidelityfx_upscaler_dx12 4.1.1 (the versions we target) — and
-// replace those presets with the one matching the actual upscale ratio. Technique per OptiScaler's
-// FSR4ModelSelection; implementation is our own. All createModel calls originate on the render thread
+// replace those presets with the one matching the actual upscale ratio. From OptiScaler's
+// FSR4ModelSelection (GPL-3.0, https://github.com/optiscaler/OptiScaler): the createModel signature
+// (kCreateModelPattern = their pattern411), its arguments, the preset numbering and the 1.29 rule.
+// The scanner, the hook and the ratio-to-preset table are ours. All createModel calls originate on the render thread
 // inside our SafeFfx* SEH scopes, and hooks install on that same thread before the context exists, so
 // there's no concurrent-patch or unguarded-crash window.
 
@@ -206,7 +232,7 @@ static std::atomic<uint32_t> gModelPresetSeen{0xFFFFFFFF};
 static std::atomic<uint32_t> gModelPresetUsed{0xFFFFFFFF};
 static uint32_t gModelPresetLoggedSeen = 0xFFFFFFFF, gModelPresetLoggedUsed = 0xFFFFFFFF;
 
-// createModel prologue, amdxcffx64 2.3.0 / amd_fidelityfx_upscaler_dx12 4.1.1.2740.
+// createModel prologue, amdxcffx64 2.3.0 / amd_fidelityfx_upscaler_dx12 4.1.1.2740 (OptiScaler's pattern411).
 static const char* kCreateModelPattern =
     "48 8B C4 48 89 58 ? 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? "
     "0F 29 70 ? 0F 29 78 ? 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 ? ? ? ? 4D 8B E8 8B FA 48 8B";
@@ -379,7 +405,7 @@ static uint64_t              gVersionIdFsr4 = 0;   // highest "4.x" version id (
 static uint64_t              gVersionId3x   = 0;   // highest "3.x" version id (0 = none)
 static bool                  gForceProvider3x = false; // set after FSR4 crashed on this GPU (e.g. RDNA3)
 static bool                  gChosenIsFsr4     = false;
-static char                  gActiveVersionName[128] = "none";
+static char                  gActiveVersionName[128] = "";   // what draws, for the log; under gLogMutex
 
 // ---------------------------------------------------------------- per-eye state
 struct SharedTex
@@ -425,6 +451,7 @@ struct Eye
     UINT ctxOutW = 0, ctxOutH = 0;
     UINT ctxRenderW = 0, ctxRenderH = 0;
     int  ctxFlags = -1;
+    int  forcedModel = 0;            // Fsr4Model, when the context runs another than AMD would pick
     bool firstDispatch = true;
 
     ComPtr<ID3D12CommandAllocator>    alloc[ALLOC_RING];
@@ -443,6 +470,7 @@ static void DestroyEyeContext(Eye& eye)
         SafeFfxDestroyContext(&eye.ctx);
         eye.ctx = nullptr;
     }
+    eye.forcedModel = 0;
     eye.firstDispatch = true;
 }
 
@@ -574,7 +602,7 @@ static bool LoadFfxLibrary(const wchar_t* dir)
 // INT8 path) access-violate on dispatch. We opt in at runtime via CreateDeviceFactory (works from a
 // plugin DLL — the usual exe-export method isn't available to us). Falls back to the OS runtime if the
 // Agility core is missing or the opt-in is refused.
-static HRESULT CreateD3D12DeviceWithAgility(IDXGIAdapter* adapter)
+static HRESULT CreateD3D12DeviceWithAgility(IDXGIAdapter* adapter, ComPtr<ID3D12Device>& device)
 {
     std::wstring coreDirW = gFfxDir + L"\\D3D12\\";     // folder holding D3D12Core.dll
     char coreDir[MAX_PATH] = {};
@@ -588,8 +616,8 @@ static HRESULT CreateD3D12DeviceWithAgility(IDXGIAdapter* adapter)
         HRESULT hrf = sdkConfig->CreateDeviceFactory(616, coreDir, IID_PPV_ARGS(&factory));
         if (SUCCEEDED(hrf) && factory)
         {
-            HRESULT hrd = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g12));
-            if (SUCCEEDED(hrd) && g12)
+            HRESULT hrd = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+            if (SUCCEEDED(hrd) && device)
             {
                 LogV("[FSR4] D3D12 device via Agility SDK v616 (SM 6.6 available for FSR4) — %s", coreDir);
                 return S_OK;
@@ -607,11 +635,14 @@ static HRESULT CreateD3D12DeviceWithAgility(IDXGIAdapter* adapter)
         Log("[FSR4] D3D12GetInterface(SDKConfiguration) unavailable — OS D3D12 too old for the Agility opt-in");
     }
 
-    return D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g12));
+    return D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
 }
 
-// Bring up the D3D11 views + the private D3D12 device/queue/fence from any Unity texture.
-static bool EnsureDevices(ID3D11Texture2D* anyUnityTex)
+static bool FgOwnsDevice();   // FrameGeneration.inl: AMD's swap chain presents on gQueue
+static void RefuseForcedModels(const char* reason);   // ModelChoice.inl
+
+// Bring up the D3D11 views + the private D3D12 device/queue/fence for Unity's D3D11 device.
+static bool EnsureDevicesFor(ID3D11Device* unityDevice)
 {
     // Re-validate against Unity's CURRENT D3D11 device every call. On a renderer refresh (EFT does one
     // when the SteamVR dashboard opens) the game can recreate its D3D11 device; our cached device,
@@ -619,8 +650,7 @@ static bool EnsureDevices(ID3D11Texture2D* anyUnityTex)
     // CopyResource runs cross-device → driver crash. If the device changed, fully tear down and rebuild
     // from the new one. Costs the FSR4 model-reload hitch, but ONLY on an actual device change — and a
     // one-time hitch beats a crash. (No-op on the common case where the device is unchanged.)
-    ComPtr<ID3D11Device> curDev;
-    anyUnityTex->GetDevice(&curDev);
+    ComPtr<ID3D11Device> curDev = unityDevice;
 
     // Two ways the interop can go stale across a renderer refresh (SteamVR dashboard lowers the game's
     // res in the background): (a) Unity recreates its D3D11 device, or (b) — the one actually observed —
@@ -635,10 +665,20 @@ static bool EnsureDevices(ID3D11Texture2D* anyUnityTex)
 
     if (g12)
     {
+        // The frame generation swap chain holds this device and queue for the window's whole life.
+        if (FgOwnsDevice())
+        {
+            Log("[FSR4] %s while frame generation presents on our D3D12 device — FSR4 off for this session",
+                deviceLost ? "D3D12 device removed" : "Unity's D3D11 device changed");
+            gStatus = FSR4_DEVICE_FAILED;
+            return false;
+        }
         if (deviceLost)
             Log("[FSR4] D3D12 device REMOVED (reason 0x%08lX) — full rebuild", (unsigned long)devReason);
         else
             Log("[FSR4] Unity D3D11 device changed (renderer refresh) — full rebuild");
+        if (devReason == DXGI_ERROR_DEVICE_HUNG)
+            RefuseForcedModels("hung the graphics card");
         if (!deviceLost)
             WaitQueueIdle();   // only touch the queue/fence while the device is still alive
         for (int e = 0; e < 2; e++)
@@ -673,7 +713,7 @@ static bool EnsureDevices(ID3D11Texture2D* anyUnityTex)
         return false;
     }
 
-    HRESULT hr = CreateD3D12DeviceWithAgility(adapter.Get());
+    HRESULT hr = CreateD3D12DeviceWithAgility(adapter.Get(), g12);
     if (FAILED(hr))
     {
         Log("[FSR4] D3D12CreateDevice failed (0x%08lX)", hr);
@@ -723,16 +763,19 @@ static bool EnsureDevices(ID3D11Texture2D* anyUnityTex)
     return true;
 }
 
-static void QueryVersionsOnce()
+static bool EnsureDevices(ID3D11Texture2D* anyUnityTex)
 {
-    if (gVersionsQueried)
-        return;
-    gVersionsQueried = true;
+    ComPtr<ID3D11Device> device;
+    anyUnityTex->GetDevice(&device);
+    return EnsureDevicesFor(device.Get());
+}
 
+static bool QueryVersions(ID3D12Device* device)
+{
     ffxQueryDescGetVersions q = {};
     q.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
     q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    q.device         = g12.Get();
+    q.device         = device;
     uint64_t count   = 0;
     q.outputCount    = &count;
 
@@ -741,8 +784,7 @@ static void QueryVersionsOnce()
     {
         Log("[FSR4] version query failed (rc=0x%X%s, count=%llu)", rc,
             rc == FFX_SEH_CRASH ? " CRASHED" : "", (unsigned long long)count);
-        gStatus = FSR4_NO_VERSIONS;
-        return;
+        return false;
     }
 
     std::vector<uint64_t>    ids(count);
@@ -753,8 +795,7 @@ static void QueryVersionsOnce()
     if (rc != FFX_API_RETURN_OK)
     {
         Log("[FSR4] version id/name query failed (rc=0x%X)", rc);
-        gStatus = FSR4_NO_VERSIONS;
-        return;
+        return false;
     }
 
     gVersionIds.clear();
@@ -782,10 +823,32 @@ static void QueryVersionsOnce()
     }
     gVersionIdFsr4 = bestFsr4 >= 0 ? gVersionIds[bestFsr4] : 0;
     gVersionId3x   = best3x   >= 0 ? gVersionIds[best3x]   : 0;
-    Log("[FSR4] providers: FSR4=%s, 3.1.x=%s",
-        bestFsr4 >= 0 ? gVersionNames[bestFsr4].c_str() : "(none)",
-        best3x   >= 0 ? gVersionNames[best3x].c_str()   : "(none)");
+    return true;
 }
+
+static const char* VersionName(uint64_t versionId)
+{
+    for (size_t i = 0; i < gVersionIds.size(); i++)
+        if (gVersionIds[i] == versionId)
+            return gVersionNames[i].c_str();
+    return "(none)";
+}
+
+static void QueryVersionsOnce()
+{
+    if (gVersionsQueried)
+        return;
+    gVersionsQueried = true;
+    if (!QueryVersions(g12.Get()))
+    {
+        gStatus = FSR4_NO_VERSIONS;
+        return;
+    }
+    Log("[FSR4] providers: FSR4=%s, 3.1.x=%s", VersionName(gVersionIdFsr4), VersionName(gVersionId3x));
+}
+
+// The choice of FSR4's model, and creating upscalers
+#include "ModelChoice.inl"
 
 // Picks the version override for a new context: FSR4 when preferred + available + not disabled after a
 // crash; otherwise the 3.1.x provider. Returns 0 only if neither is enumerable (falls to ffx default).
@@ -798,6 +861,33 @@ static uint64_t ResolveProviderVersionId(bool preferFsr4)
     }
     gChosenIsFsr4 = false;
     return gVersionId3x;   // force the 3.1.x provider (0 → ffx default only if no 3.x enumerated)
+}
+
+// The log names what draws whenever that changes: AMD's version number alone does not say it
+static void ReportActive(ffxContext* context)
+{
+    ffxQueryGetProviderVersion provider = {};
+    provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    bool named = SafeFfxQuery(context, &provider.header) == FFX_API_RETURN_OK && provider.versionName;
+    const char* version = named ? provider.versionName : "?";
+
+    char active[128];
+    int model = RunningModel(*context);
+    if (model == MODEL_FSR3 && *version == '4')
+        snprintf(active, sizeof(active), "FSR 3 (AMD's %s has no FSR4 model for this card)", version);
+    else if (model == MODEL_FP8 || model == MODEL_INT8 || model == MODEL_INT8_LITE)
+        snprintf(active, sizeof(active), "FSR4 %s (%s)", version, ModelName(model));
+    else
+        snprintf(active, sizeof(active), "%s %s", gChosenIsFsr4 ? "FSR4" : "FSR", version);
+
+    bool changed;
+    {
+        std::lock_guard<std::mutex> lock(gLogMutex);
+        changed = strcmp(active, gActiveVersionName) != 0;
+        strncpy_s(gActiveVersionName, active, _TRUNCATE);
+    }
+    if (changed)
+        Log("[FSR4] active — %s", active);
 }
 
 static bool CreateEyeContext(Eye& eye, UINT renderW, UINT renderH, UINT outW, UINT outH, int flags)
@@ -821,98 +911,71 @@ static bool CreateEyeContext(Eye& eye, UINT renderW, UINT renderH, UINT outW, UI
     // model-reload hitch. Without it (flatscreen) the context is sized to the real render res and rebuilt
     // when that changes, which only happens on a quality change.
     bool dynamicRes = (flags & FSR4F_DYNAMIC_RES) != 0;
-    ffxCreateContextDescUpscale desc = {};
-    desc.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    desc.flags          = ffxFlags;
-    desc.maxRenderSize  = dynamicRes ? FfxApiDimensions2D{outW, outH} : FfxApiDimensions2D{renderW, renderH};
-    desc.maxUpscaleSize = {outW, outH};
-    desc.fpMessage      = &FfxMessageCallback;
-
-    ffxCreateBackendDX12Desc backend = {};
-    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-    backend.device      = g12.Get();
-    desc.header.pNext   = &backend.header;
-
-    ffxCreateContextDescUpscaleVersion apiVersion = {};
-    apiVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
-    apiVersion.version     = FFX_UPSCALER_VERSION;
-    backend.header.pNext   = &apiVersion.header;
+    UpscalerRequest request = {g12.Get(), dynamicRes ? outW : renderW, dynamicRes ? outH : renderH, outW, outH, ffxFlags};
 
     bool preferFsr4 = (flags & FSR4F_PREFER_FSR4) != 0;
-    uint64_t overrideId = ResolveProviderVersionId(preferFsr4);
+    uint64_t versionId = ResolveProviderVersionId(preferFsr4);
 
-    ffxOverrideVersion over = {};
-    over.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-    if (overrideId != 0)
+    int model = gChosenIsFsr4 ? ModelToForce(flags) : MODEL_AUTOMATIC;
+    if (model != MODEL_AUTOMATIC && !ProveModel(versionId, model))
+        model = MODEL_AUTOMATIC;
+    auto create = [&]() -> ffxReturnCode_t
     {
-        over.versionId         = overrideId;
-        apiVersion.header.pNext = &over.header;
+        if (model == MODEL_AUTOMATIC)
+            return CreateUpscaler(request, versionId, &eye.ctx);
+        return CreateForcedUpscaler(request, versionId, model, &eye.ctx) ? FFX_API_RETURN_OK : FFX_API_RETURN_ERROR;
+    };
+    ffxReturnCode_t rc = create();
+    if (rc != FFX_API_RETURN_OK && model != MODEL_AUTOMATIC)
+    {
+        RefuseModel(model, "could not be created");
+        model = MODEL_AUTOMATIC;
+        rc = create();
     }
-
-    ffxReturnCode_t rc = SafeFfxCreateContext(&eye.ctx, &desc.header);
 
     // If creating the FSR4 context itself crashed, permanently drop to the 3.1.x provider and retry.
     if (rc == FFX_SEH_CRASH && gChosenIsFsr4 && !gForceProvider3x)
     {
         Log("[FSR4] FSR4 context creation crashed on this GPU — switching to the FSR 3.1.x provider");
         gForceProvider3x = true;
-        overrideId = ResolveProviderVersionId(preferFsr4);
-        over.versionId = overrideId;
-        apiVersion.header.pNext = overrideId != 0 ? &over.header : nullptr;
-        rc = SafeFfxCreateContext(&eye.ctx, &desc.header);
+        versionId = ResolveProviderVersionId(preferFsr4);
+        rc = create();
     }
     // A non-crash refusal of the override — retry with the ffx default provider.
-    else if (rc != FFX_API_RETURN_OK && rc != FFX_SEH_CRASH && overrideId != 0)
+    else if (rc != FFX_API_RETURN_OK && rc != FFX_SEH_CRASH && versionId != 0)
     {
         Log("[FSR4] context creation with version override failed (rc=0x%X) — retrying default provider", rc);
-        apiVersion.header.pNext = nullptr;
-        gChosenIsFsr4    = false;
-        rc = SafeFfxCreateContext(&eye.ctx, &desc.header);
-    }
-    if (rc != FFX_API_RETURN_OK)
-    {
-        Log("[FSR4] ffxCreateContext failed (rc=0x%X%s, out %ux%u, flags 0x%X)", rc,
-            rc == FFX_SEH_CRASH ? " CRASHED — disabling FSR4, game will fall back to FSR3" : "", outW, outH, ffxFlags);
-        eye.ctx = nullptr;
-        gStatus = FSR4_CONTEXT_FAILED;
-        return false;
+        versionId = 0;
+        gChosenIsFsr4 = false;
+        rc = create();
     }
 
     // If this create lazily loaded a provider dll, the pre-create install missed it and THIS context's
     // model was chosen unhooked — hook now and recreate once so the correction actually applies.
-    if ((flags & FSR4F_MODEL_FIX) && InstallModelHooksSafe() > 0)
+    if (rc == FFX_API_RETURN_OK && (flags & FSR4F_MODEL_FIX) && InstallModelHooksSafe() > 0)
     {
         Log("[FSR4] model-fix: provider dll loaded during context create — recreating with hooks live");
         WaitQueueIdle();
         SafeFfxDestroyContext(&eye.ctx);
         eye.ctx = nullptr;
-        rc = SafeFfxCreateContext(&eye.ctx, &desc.header);
-        if (rc != FFX_API_RETURN_OK)
-        {
-            Log("[FSR4] ffxCreateContext failed on model-fix recreate (rc=0x%X)", rc);
-            eye.ctx = nullptr;
-            gStatus = FSR4_CONTEXT_FAILED;
-            return false;
-        }
+        rc = create();
     }
-
-    ffxQueryGetProviderVersion pv = {};
-    pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    if (SafeFfxQuery(&eye.ctx, &pv.header) == FFX_API_RETURN_OK && pv.versionName)
+    if (rc != FFX_API_RETURN_OK)
     {
-        strncpy_s(gActiveVersionName, pv.versionName, _TRUNCATE);
-        LogV("[FSR4] upscale context created: provider %s (out %ux%u, flags 0x%X)", pv.versionName, outW, outH, ffxFlags);
+        Log("[FSR4] ffxCreateContext failed (rc=0x%X%s, out %ux%u, flags 0x%X)", rc,
+            rc == FFX_SEH_CRASH ? " CRASHED — disabling FSR4, game will fall back to FSR3" : "", outW, outH, ffxFlags);
+        gStatus = FAILED(g12->GetDeviceRemovedReason()) ? FSR4_DEVICE_LOST : FSR4_CONTEXT_FAILED;
+        return false;
     }
-    else
-    {
-        LogV("[FSR4] upscale context created (out %ux%u, flags 0x%X)", outW, outH, ffxFlags);
-    }
+    LogV("[FSR4] upscale context created (out %ux%u, flags 0x%X)", outW, outH, ffxFlags);
+    ReportActive(&eye.ctx);
 
     eye.ctxOutW = outW;
     eye.ctxOutH = outH;
     eye.ctxRenderW = renderW;
     eye.ctxRenderH = renderH;
     eye.ctxFlags = flags & ~kPerDispatchFlags;   // same mask as the needCtxRebuild comparison
+    eye.forcedModel = model;
     eye.firstDispatch = true;
     return true;
 }
@@ -938,35 +1001,17 @@ static DXGI_FORMAT CoerceTypedFormat(DXGI_FORMAT f)
     }
 }
 
-// (Re)build one shared D3D12<->D3D11 texture mirroring the given Unity texture.
-// Created on our D3D12 device (HEAP_FLAG_SHARED), opened into Unity's D3D11 device via
-// OpenSharedResource1 so we can CopyResource against Unity's textures. Sync is fence-based; the
+// One texture both devices see: created on our D3D12 device (HEAP_FLAG_SHARED), opened into Unity's D3D11
+// device via OpenSharedResource1 so we can CopyResource against Unity's textures. Sync is fence-based; the
 // FSR backend restores every external resource to its declared initial state (COMMON) at the end of
 // each dispatch (UnregisterResourcesDX12), so the cross-API handoff stays COMMON-consistent.
 //
 // OpenSharedResource1 is picky about the D3D12 resource flags (observed: E_INVALIDARG for a plain
 // R16G16B16A16_FLOAT on RX 9070 XT). We try a few flag combos, most-compatible first, and use the
 // first that actually opens — logging each attempt so a total failure is diagnosable.
-static bool EnsureSharedTex(SharedTex& st, ID3D11Texture2D* unityTex, bool needUav, const char* label)
+static bool CreateSharedPair(UINT width, UINT height, DXGI_FORMAT format, bool needUav, const char* label,
+                             ComPtr<ID3D12Resource>& outRes12, ComPtr<ID3D11Texture2D>& outTex11)
 {
-    D3D11_TEXTURE2D_DESC ud = {};
-    unityTex->GetDesc(&ud);
-
-    if (st.tex11 && st.unityPtr == unityTex && st.width == ud.Width && st.height == ud.Height && st.format == ud.Format)
-        return true;
-
-    if (ud.SampleDesc.Count > 1)
-    {
-        Log("[FSR4] %s texture is MSAA — unsupported", label);
-        return false;
-    }
-
-    st = SharedTex{};
-
-    DXGI_FORMAT sharedFmt = CoerceTypedFormat(ud.Format);
-    LogV("[FSR4] %s: unity desc %ux%u fmt %d (->%d) arraySize %u mips %u miscFlags 0x%X",
-        label, ud.Width, ud.Height, ud.Format, sharedFmt, ud.ArraySize, ud.MipLevels, ud.MiscFlags);
-
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
@@ -984,11 +1029,11 @@ static bool EnsureSharedTex(SharedTex& st, ID3D11Texture2D* unityTex, bool needU
         ComPtr<ID3D12Resource> res12;
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width            = ud.Width;
-        rd.Height           = ud.Height;
+        rd.Width            = width;
+        rd.Height           = height;
         rd.DepthOrArraySize = 1;
         rd.MipLevels        = 1;
-        rd.Format           = sharedFmt;
+        rd.Format           = format;
         rd.SampleDesc       = {1, 0};
         rd.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         rd.Flags            = c.flags;
@@ -1018,20 +1063,517 @@ static bool EnsureSharedTex(SharedTex& st, ID3D11Texture2D* unityTex, bool needU
             continue;
         }
 
-        st.res12    = res12;
-        st.tex11    = tex11;
-        st.unityPtr = unityTex;
-        st.width    = ud.Width;
-        st.height   = ud.Height;
-        st.format   = ud.Format;
-        LogV("[FSR4] shared %s texture created via '%s': %ux%u fmt %d%s", label, c.name, ud.Width, ud.Height, sharedFmt, needUav ? " +UAV" : "");
+        outRes12 = res12;
+        outTex11 = tex11;
+        LogV("[FSR4] shared %s texture created via '%s': %ux%u fmt %d%s", label, c.name, width, height, format, needUav ? " +UAV" : "");
         return true;
     }
 
-    Log("[FSR4] ALL sharing combos failed for %s (%dx%d fmt %d) — cross-API texture sharing unsupported here",
-        label, ud.Width, ud.Height, sharedFmt);
+    Log("[FSR4] ALL sharing combos failed for %s (%ux%u fmt %d) — cross-API texture sharing unsupported here",
+        label, width, height, format);
     return false;
 }
+
+// (Re)build one shared D3D12<->D3D11 texture mirroring the given Unity texture.
+static bool EnsureSharedTex(SharedTex& st, ID3D11Texture2D* unityTex, bool needUav, const char* label)
+{
+    D3D11_TEXTURE2D_DESC ud = {};
+    unityTex->GetDesc(&ud);
+
+    if (st.tex11 && st.unityPtr == unityTex && st.width == ud.Width && st.height == ud.Height && st.format == ud.Format)
+        return true;
+
+    if (ud.SampleDesc.Count > 1)
+    {
+        Log("[FSR4] %s texture is MSAA — unsupported", label);
+        return false;
+    }
+
+    st = SharedTex{};
+
+    DXGI_FORMAT sharedFmt = CoerceTypedFormat(ud.Format);
+    LogV("[FSR4] %s: unity desc %ux%u fmt %d (->%d) arraySize %u mips %u miscFlags 0x%X",
+        label, ud.Width, ud.Height, ud.Format, sharedFmt, ud.ArraySize, ud.MipLevels, ud.MiscFlags);
+
+    if (!CreateSharedPair(ud.Width, ud.Height, sharedFmt, needUav, label, st.res12, st.tex11))
+        return false;
+    st.unityPtr = unityTex;
+    st.width    = ud.Width;
+    st.height   = ud.Height;
+    st.format   = ud.Format;
+    return true;
+}
+
+// ---------------------------------------------------------------- OFXR frame-generation guides
+// OFXR-Bridge (an OpenXR layer) makes its frame generation from a game's motion vectors and depth, taken from the game's DLSS
+// calls: it hooks NVSDK_NGX_D3D11_CreateFeature / EvaluateFeature / ReleaseFeature in any loaded _nvngx.dll, copies the textures
+// of each Evaluate onto its own D3D12 device and tags the Output texture. The tag follows whole-texture copies, and OFXR uses the
+// guides for the headset image that carries it. On a GPU without DLSS nothing makes those calls, so ofxr/_nvngx.dll (the three
+// entry points, nothing behind them) is loaded and called per eye with what the upscale used. Output = the eye's final image:
+// Unity draws its last pass into the headset image (a draw, not a copy the tag could follow), so OFXR_HEADSET reads it off the
+// render target bound at the end of the eye's camera; OFXR_UPSCALED tags the upscaled image instead.
+enum OfxrMode : int { OFXR_OFF = 0, OFXR_HEADSET = 1, OFXR_UPSCALED = 2 };
+
+// NGX's parameter table: its vtable is the ABI (the same declaration order as NVIDIA's header, MSVC lays out both)
+struct NgxParameter
+{
+    virtual void Set(const char* name, unsigned long long value) = 0;
+    virtual void Set(const char* name, float value) = 0;
+    virtual void Set(const char* name, double value) = 0;
+    virtual void Set(const char* name, unsigned int value) = 0;
+    virtual void Set(const char* name, int value) = 0;
+    virtual void Set(const char* name, ID3D11Resource* value) = 0;
+    virtual void Set(const char* name, ID3D12Resource* value) = 0;
+    virtual void Set(const char* name, void* value) = 0;
+    virtual int Get(const char* name, unsigned long long* value) const = 0;
+    virtual int Get(const char* name, float* value) const = 0;
+    virtual int Get(const char* name, double* value) const = 0;
+    virtual int Get(const char* name, unsigned int* value) const = 0;
+    virtual int Get(const char* name, int* value) const = 0;
+    virtual int Get(const char* name, ID3D11Resource** value) const = 0;
+    virtual int Get(const char* name, ID3D12Resource** value) const = 0;
+    virtual int Get(const char* name, void** value) const = 0;
+    virtual void Reset() = 0;
+};
+struct NgxHandle { unsigned int Id; };
+
+static const int kNgxSuccess       = 0x1;
+static const int kNgxFail          = (int)0xBAD00000;
+static const int kNgxSuperSampling = 1;
+// DLSS feature create flags
+static const int kNgxIsHdr = 1 << 0, kNgxMvLowRes = 1 << 1, kNgxMvJittered = 1 << 2, kNgxDepthInverted = 1 << 3;
+
+// Named numbers and textures. A number reads back as any number type, as NGX's own table does.
+class NgxTable final : public NgxParameter
+{
+    struct Entry { const char* name; double number; void* pointer; bool isPointer; bool isD3D12; };
+    Entry entries[32] = {};
+    int   entryCount = 0;
+
+    const Entry* Find(const char* name) const
+    {
+        for (int index = 0; index < entryCount; index++)
+            if (strcmp(entries[index].name, name) == 0)
+                return &entries[index];
+        return nullptr;
+    }
+    Entry* Slot(const char* name)
+    {
+        if (const Entry* found = Find(name))
+            return const_cast<Entry*>(found);
+        if (entryCount >= 32)
+            return nullptr;
+        Entry* added = &entries[entryCount++];
+        added->name = name;
+        return added;
+    }
+    void Number(const char* name, double value)
+    {
+        if (Entry* entry = Slot(name)) { entry->number = value; entry->isPointer = false; }
+    }
+    void Pointer(const char* name, void* value, bool isD3D12)
+    {
+        if (Entry* entry = Slot(name)) { entry->pointer = value; entry->isPointer = true; entry->isD3D12 = isD3D12; }
+    }
+    template <class T> int ReadNumber(const char* name, T* value) const
+    {
+        const Entry* entry = Find(name);
+        if (!entry || entry->isPointer || !value) return kNgxFail;
+        *value = (T)entry->number;
+        return kNgxSuccess;
+    }
+    int ReadPointer(const char* name, void** value, bool wantD3D12) const
+    {
+        const Entry* entry = Find(name);
+        if (!entry || !entry->isPointer || !value || entry->isD3D12 != wantD3D12) return kNgxFail;
+        *value = entry->pointer;
+        return kNgxSuccess;
+    }
+
+public:
+    void Set(const char* name, unsigned long long value) override { Number(name, (double)value); }
+    void Set(const char* name, float value) override              { Number(name, value); }
+    void Set(const char* name, double value) override             { Number(name, value); }
+    void Set(const char* name, unsigned int value) override       { Number(name, value); }
+    void Set(const char* name, int value) override                { Number(name, value); }
+    void Set(const char* name, ID3D11Resource* value) override    { Pointer(name, value, false); }
+    void Set(const char* name, ID3D12Resource* value) override    { Pointer(name, value, true); }
+    void Set(const char* name, void* value) override              { Pointer(name, value, false); }
+    int Get(const char* name, unsigned long long* value) const override { return ReadNumber(name, value); }
+    int Get(const char* name, float* value) const override              { return ReadNumber(name, value); }
+    int Get(const char* name, double* value) const override             { return ReadNumber(name, value); }
+    int Get(const char* name, unsigned int* value) const override       { return ReadNumber(name, value); }
+    int Get(const char* name, int* value) const override                { return ReadNumber(name, value); }
+    int Get(const char* name, ID3D11Resource** value) const override    { return ReadPointer(name, (void**)value, false); }
+    int Get(const char* name, ID3D12Resource** value) const override    { return ReadPointer(name, (void**)value, true); }
+    int Get(const char* name, void** value) const override
+    {
+        const Entry* entry = Find(name);
+        if (!entry || !entry->isPointer || !value) return kNgxFail;
+        *value = entry->pointer;
+        return kNgxSuccess;
+    }
+    void Reset() override { entryCount = 0; }
+};
+
+typedef int (__cdecl *PfnNgxCreate)(ID3D11DeviceContext*, int, NgxParameter*, NgxHandle**);
+typedef int (__cdecl *PfnNgxEvaluate)(ID3D11DeviceContext*, const NgxHandle*, const NgxParameter*, void*);
+typedef int (__cdecl *PfnNgxRelease)(NgxHandle*);
+
+static std::atomic<int> gOfxrMode{OFXR_OFF};
+// OFXR reads the vectors as DLSS does. Tarkov hands DLSS (-width, +height) for the same motion it hands FSR as (-1, -1): the
+// FSR scale with Y turned round (Fsr4SetOfxrMotionFlip bit 1, on from C# by default; bit 0 turns X round for an A/B).
+static std::atomic<int> gOfxrMotionFlip{2};
+static HMODULE        gStandIn        = nullptr;
+static PfnNgxCreate   pfnNgxCreate    = nullptr;
+static PfnNgxEvaluate pfnNgxEvaluate  = nullptr;
+static PfnNgxRelease  pfnNgxRelease   = nullptr;
+static uint8_t        gCreateEntryByte = 0, gEvaluateEntryByte = 0;   // as built; OFXR's inline hooks rewrite them
+static bool           gStandInRefused = false;   // not this run (NVIDIA, a real _nvngx.dll, the file missing)
+static bool           gOfxrSeen       = false;
+static ULONGLONG      gOfxrNextLook   = 0;
+static bool           gLoggedWaitingForHook = false, gLoggedHooked = false;
+
+struct OfxrEye
+{
+    NgxHandle*  handle = nullptr;
+    UINT        imageWidth = 0, imageHeight = 0;
+    int         createFlags = 0;
+    ComPtr<ID3D11Texture2D> typedOutput;   // the image's typed, writable copy OFXR gets as Output (see OfxrFeed)
+    bool        loggedFormat = false;
+    bool        fresh = false;          // upscaled since the last feed (OFXR_HEADSET)
+    FrameParams frame = {};
+    void*       imagesSeen[6] = {};     // for the log: a few that take turns = the headset's swapchain, one = Unity's own texture
+    int         imagesSeenCount = 0;
+    uint64_t    feeds = 0;
+    bool        loggedArray = false, loggedNoTarget = false, loggedMsaa = false;
+};
+static OfxrEye gOfxrEyes[2];
+static int     gOfxrLastEye = -1;
+
+// OFXR's layer exports its provider API, whatever its DLL is called in a release. Looked for every 2 s until found.
+static bool OfxrLayerLoaded()
+{
+    if (gOfxrSeen)
+        return true;
+    ULONGLONG now = GetTickCount64();
+    if (now < gOfxrNextLook)
+        return false;
+    gOfxrNextLook = now + 2000;
+    HMODULE modules[1024];
+    DWORD bytes = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes))
+        return false;
+    DWORD moduleCount = bytes / sizeof(HMODULE);
+    if (moduleCount > 1024)
+        moduleCount = 1024;
+    for (DWORD index = 0; index < moduleCount; index++)
+    {
+        if (GetProcAddress(modules[index], "OFXR_GetProviderApiVersionV1"))
+        {
+            gOfxrSeen = true;
+            Log("[FSR4] OFXR-Bridge is loaded: its frame generation gets FSR4's motion vectors and depth");
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool NvidiaAdapter()
+{
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC description = {};
+    return g11 && SUCCEEDED(g11.As(&dxgiDevice)) && SUCCEEDED(dxgiDevice->GetAdapter(&adapter))
+        && SUCCEEDED(adapter->GetDesc(&description)) && description.VendorId == 0x10DE;
+}
+
+static bool EnsureStandIn()
+{
+    if (gStandIn)
+        return true;
+    if (gStandInRefused || !g11 || !OfxrLayerLoaded())
+        return false;
+    gStandInRefused = true;
+    // (NVIDIA: the game's own DLSS calls are OFXR's; two modules of one name would leave OFXR hooking either)
+    if (NvidiaAdapter())
+    {
+        Log("[FSR4] OFXR: an NVIDIA GPU - OFXR takes its guides from DLSS itself, no stand-in");
+        return false;
+    }
+    if (GetModuleHandleW(L"_nvngx.dll"))
+    {
+        Log("[FSR4] OFXR: an _nvngx.dll is already loaded - no stand-in");
+        return false;
+    }
+    std::wstring path = gFfxDir + L"\\ofxr\\_nvngx.dll";
+    HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!module)
+    {
+        Log("[FSR4] OFXR: couldn't load ofxr\\_nvngx.dll (error %lu) - no frame-generation guides", GetLastError());
+        return false;
+    }
+    pfnNgxCreate   = (PfnNgxCreate)GetProcAddress(module, "NVSDK_NGX_D3D11_CreateFeature");
+    pfnNgxEvaluate = (PfnNgxEvaluate)GetProcAddress(module, "NVSDK_NGX_D3D11_EvaluateFeature");
+    pfnNgxRelease  = (PfnNgxRelease)GetProcAddress(module, "NVSDK_NGX_D3D11_ReleaseFeature");
+    if (!pfnNgxCreate || !pfnNgxEvaluate || !pfnNgxRelease)
+    {
+        FreeLibrary(module);
+        Log("[FSR4] OFXR: ofxr\\_nvngx.dll is missing its entry points - no frame-generation guides");
+        return false;
+    }
+    gCreateEntryByte   = *(const uint8_t*)pfnNgxCreate;
+    gEvaluateEntryByte = *(const uint8_t*)pfnNgxEvaluate;
+    gStandIn = module;
+    gStandInRefused = false;
+    Log("[FSR4] OFXR: stand-in _nvngx.dll loaded, waiting for OFXR to hook it");
+    return true;
+}
+
+// A feature created before OFXR hooks Create is one it never sees (every Evaluate of it then passes it by)
+static bool StandInHooked()
+{
+    bool hooked = *(const volatile uint8_t*)pfnNgxCreate != gCreateEntryByte
+               && *(const volatile uint8_t*)pfnNgxEvaluate != gEvaluateEntryByte;
+    if (hooked && !gLoggedHooked)
+    {
+        gLoggedHooked = true;
+        Log("[FSR4] OFXR hooked the stand-in: sending it the guides");
+    }
+    else if (!hooked && !gLoggedWaitingForHook)
+    {
+        gLoggedWaitingForHook = true;
+        Log("[FSR4] OFXR: waiting for OFXR to hook the stand-in (it looks every 50 ms)");
+    }
+    return hooked;
+}
+
+static void OfxrRelease(OfxrEye& ofxrEye)
+{
+    if (ofxrEye.handle && pfnNgxRelease)
+        pfnNgxRelease(ofxrEye.handle);
+    ofxrEye.handle = nullptr;
+    ofxrEye.imageWidth = ofxrEye.imageHeight = 0;
+    ofxrEye.createFlags = 0;
+    ofxrEye.fresh = false;
+    ofxrEye.typedOutput.Reset();
+}
+
+// A format of the same bits that D3D12 can write through a typed UAV (UNKNOWN = none we handle)
+static DXGI_FORMAT TypedWritableFormat(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:    return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:      return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:     return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R11G11B10_FLOAT:        return DXGI_FORMAT_R11G11B10_FLOAT;
+    default:                                 return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// The NGX create parameters, also repeated in every evaluate (OFXR reads some of them there)
+static void SetStreamShape(NgxTable& table, const FrameParams& frame, UINT imageWidth, UINT imageHeight, int createFlags)
+{
+    table.Set("Width", (unsigned int)frame.renderW);
+    table.Set("Height", (unsigned int)frame.renderH);
+    table.Set("OutWidth", imageWidth);
+    table.Set("OutHeight", imageHeight);
+    table.Set("DLSS.Feature.Create.Flags", createFlags);
+}
+
+// OFXR's D3D11 path records a write-access (UAV) barrier on its D3D12 copy of Output but gives that copy write access only
+// when Output's format allows it: the headset image is TYPELESS, the barrier is invalid, OFXR's command list fails to close
+// and every later Evaluate fails (one publication per eye, then none). So OFXR gets a typed copy of the image as Output, and
+// copying it back into the image moves OFXR's tag over (its CopyResource hook carries the tag on a whole-texture copy).
+static void OfxrFeed(int eye, ID3D11Texture2D* image, const FrameParams& frame)
+{
+    OfxrEye& ofxrEye = gOfxrEyes[eye];
+    D3D11_TEXTURE2D_DESC imageDesc = {};
+    image->GetDesc(&imageDesc);
+
+    DXGI_FORMAT typedFormat = TypedWritableFormat(imageDesc.Format);
+    if (typedFormat == DXGI_FORMAT_UNKNOWN)
+    {
+        if (!ofxrEye.loggedFormat)
+        {
+            ofxrEye.loggedFormat = true;
+            Log("[FSR4] OFXR: eye %d's image format %d isn't handled - no guides", eye, (int)imageDesc.Format);
+        }
+        return;
+    }
+    D3D11_TEXTURE2D_DESC typedDesc = {};
+    if (ofxrEye.typedOutput)
+        ofxrEye.typedOutput->GetDesc(&typedDesc);
+    if (!ofxrEye.typedOutput || typedDesc.Width != imageDesc.Width || typedDesc.Height != imageDesc.Height
+        || typedDesc.Format != typedFormat)
+    {
+        ofxrEye.typedOutput.Reset();
+        D3D11_TEXTURE2D_DESC create = {};
+        create.Width = imageDesc.Width;
+        create.Height = imageDesc.Height;
+        create.MipLevels = 1;
+        create.ArraySize = 1;
+        create.Format = typedFormat;
+        create.SampleDesc.Count = 1;
+        create.Usage = D3D11_USAGE_DEFAULT;
+        create.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        HRESULT result = g11->CreateTexture2D(&create, nullptr, &ofxrEye.typedOutput);
+        if (FAILED(result))
+        {
+            Log("[FSR4] OFXR: couldn't make eye %d's typed image copy (0x%08lx) - no guides", eye, (unsigned long)result);
+            return;
+        }
+    }
+    gCtx11->CopyResource(ofxrEye.typedOutput.Get(), image);
+
+    // Motion vectors at the render size, as Unity makes them: not jittered (unless the jitter-cancel experiment says so)
+    int createFlags = kNgxMvLowRes;
+    if (frame.flags & FSR4F_DEPTH_INVERTED)   createFlags |= kNgxDepthInverted;
+    if (frame.flags & FSR4F_HDR)              createFlags |= kNgxIsHdr;
+    if (frame.flags & FSR4F_MV_JITTER_CANCEL) createFlags |= kNgxMvJittered;
+
+    if (!ofxrEye.handle || ofxrEye.imageWidth != imageDesc.Width || ofxrEye.imageHeight != imageDesc.Height
+        || ofxrEye.createFlags != createFlags)
+    {
+        OfxrRelease(ofxrEye);
+        NgxTable create;
+        SetStreamShape(create, frame, imageDesc.Width, imageDesc.Height, createFlags);
+        NgxHandle* handle = nullptr;
+        int result = pfnNgxCreate(gCtx11.Get(), kNgxSuperSampling, &create, &handle);
+        if (result != kNgxSuccess || !handle)
+        {
+            Log("[FSR4] OFXR: the stand-in's create failed (0x%x)", result);
+            return;
+        }
+        ofxrEye.handle = handle;
+        ofxrEye.imageWidth = imageDesc.Width;
+        ofxrEye.imageHeight = imageDesc.Height;
+        ofxrEye.createFlags = createFlags;
+        Log("[FSR4] OFXR guides, eye %d: render %dx%d, headset image %ux%u (format %d), flags 0x%x",
+            eye, frame.renderW, frame.renderH, imageDesc.Width, imageDesc.Height, (int)imageDesc.Format, createFlags);
+    }
+
+    NgxTable table;
+    SetStreamShape(table, frame, imageDesc.Width, imageDesc.Height, createFlags);
+    table.Set("Output", static_cast<ID3D11Resource*>(ofxrEye.typedOutput.Get()));
+    table.Set("MotionVectors", static_cast<ID3D11Resource*>(static_cast<ID3D11Texture2D*>(frame.mvecTex)));
+    table.Set("Depth", static_cast<ID3D11Resource*>(static_cast<ID3D11Texture2D*>(frame.depthTex)));
+    table.Set("DLSS.Render.Subrect.Dimensions.Width", (unsigned int)frame.renderW);
+    table.Set("DLSS.Render.Subrect.Dimensions.Height", (unsigned int)frame.renderH);
+    table.Set("DLSS.Output.Subrect.Base.X", 0u);
+    table.Set("DLSS.Output.Subrect.Base.Y", 0u);
+    table.Set("DLSS.Input.MV.Subrect.Base.X", 0u);
+    table.Set("DLSS.Input.MV.Subrect.Base.Y", 0u);
+    table.Set("DLSS.Input.Depth.Subrect.Base.X", 0u);
+    table.Set("DLSS.Input.Depth.Subrect.Base.Y", 0u);
+    int motionFlip = gOfxrMotionFlip.load();
+    table.Set("MV.Scale.X", (motionFlip & 1) ? -frame.mvScaleX : frame.mvScaleX);
+    table.Set("MV.Scale.Y", (motionFlip & 2) ? -frame.mvScaleY : frame.mvScaleY);
+    table.Set("Jitter.Offset.X", frame.jitterX);
+    table.Set("Jitter.Offset.Y", frame.jitterY);
+    table.Set("Reset", (frame.flags & FSR4F_RESET) ? 1 : 0);
+    table.Set("FrameTimeDeltaInMsec", frame.dtMs);
+    pfnNgxEvaluate(gCtx11.Get(), ofxrEye.handle, &table, nullptr);
+    gCtx11->CopyResource(image, ofxrEye.typedOutput.Get());
+    if (ofxrEye.feeds++ == 0)
+        Log("[FSR4] OFXR: first guides sent for eye %d", eye);
+}
+
+// From the render event, once the upscale is in Unity's output
+static void OfxrAfterUpscale(int eye, ID3D11Texture2D* upscaled, const FrameParams& frame)
+{
+    int mode = gOfxrMode.load();
+    if (mode == OFXR_OFF)
+    {
+        OfxrRelease(gOfxrEyes[0]);
+        OfxrRelease(gOfxrEyes[1]);
+        return;
+    }
+    if (!(frame.flags & FSR4F_OFXR_EYE) || !EnsureStandIn() || !StandInHooked())
+        return;
+    if (mode == OFXR_UPSCALED)
+    {
+        OfxrFeed(eye, upscaled, frame);
+        return;
+    }
+    gOfxrEyes[eye].frame = frame;
+    gOfxrEyes[eye].fresh = true;
+    gOfxrLastEye = eye;
+}
+
+// CameraEvent.AfterEverything on the VR camera: the eye that was just upscaled has drawn its final image into the bound target
+// (MultiPass renders one eye to the end before the next)
+static void __stdcall OnOfxrEvent(int)
+{
+    std::lock_guard<std::recursive_mutex> renderLock(gRenderMutex);
+    if (gOfxrMode.load() != OFXR_HEADSET || !gCtx11 || gOfxrLastEye < 0)
+        return;
+    int eye = gOfxrLastEye;
+    OfxrEye& ofxrEye = gOfxrEyes[eye];
+    if (!ofxrEye.fresh)
+        return;
+    ofxrEye.fresh = false;
+
+    ComPtr<ID3D11RenderTargetView> view;
+    gCtx11->OMGetRenderTargets(1, &view, nullptr);
+    if (!view)
+    {
+        if (!ofxrEye.loggedNoTarget)
+        {
+            ofxrEye.loggedNoTarget = true;
+            Log("[FSR4] OFXR: no render target bound at the end of eye %d - no guides", eye);
+        }
+        return;
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC viewDesc = {};
+    view->GetDesc(&viewDesc);
+    ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> image;
+    if (!resource || FAILED(resource.As(&image)))
+        return;
+    D3D11_TEXTURE2D_DESC imageDesc = {};
+    image->GetDesc(&imageDesc);
+
+    bool seen = false;
+    for (int index = 0; index < ofxrEye.imagesSeenCount; index++)
+        seen = seen || ofxrEye.imagesSeen[index] == image.Get();
+    if (!seen && ofxrEye.imagesSeenCount < 6)
+    {
+        ofxrEye.imagesSeen[ofxrEye.imagesSeenCount++] = image.Get();
+        Log("[FSR4] OFXR: eye %d's final image #%d: %p %ux%u format %d, %u slice(s), MSAA %u",
+            eye, ofxrEye.imagesSeenCount, image.Get(), imageDesc.Width, imageDesc.Height, (int)imageDesc.Format,
+            imageDesc.ArraySize, imageDesc.SampleDesc.Count);
+    }
+    if (imageDesc.ArraySize != 1 || viewDesc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)
+    {
+        if (!ofxrEye.loggedArray)
+        {
+            ofxrEye.loggedArray = true;
+            Log("[FSR4] OFXR: eye %d draws into slice %u of a %u-slice texture - not handled, no guides",
+                eye, viewDesc.Texture2DArray.FirstArraySlice, imageDesc.ArraySize);
+        }
+        return;
+    }
+    if (imageDesc.SampleDesc.Count > 1)
+    {
+        if (!ofxrEye.loggedMsaa)
+        {
+            ofxrEye.loggedMsaa = true;
+            Log("[FSR4] OFXR: eye %d's final image is multisampled - not handled, no guides", eye);
+        }
+        return;
+    }
+    OfxrFeed(eye, image.Get(), ofxrEye.frame);
+}
+
+// AMD FSR frame generation (shares this file's device, queue, fence, logging and SEH shims)
+#include "FrameGeneration.inl"
 
 // ---------------------------------------------------------------- the per-eye render event
 static void DoRenderEvent(int eventId)
@@ -1229,6 +1771,16 @@ static void DoRenderEvent(int eventId)
         // close/submit nothing; leave output untouched (C# falls back once it polls status)
         e.cmdList->Close();
 
+        // A forced model that fails makes way for the card's own (next frame)
+        if (e.forcedModel != MODEL_AUTOMATIC && SUCCEEDED(g12->GetDeviceRemovedReason()))
+        {
+            RefuseForcedModels("failed while drawing");
+            WaitQueueIdle();
+            for (int i = 0; i < 2; i++)
+                DestroyEyeContext(gEyes[i]);
+            return;
+        }
+
         // FSR4 dispatch crashed on this GPU (e.g. RDNA3's INT8 path) — switch to the native FSR 3.1.x
         // provider and rebuild the contexts. Next frame retries with 3.1.x instead of dropping all the
         // way to the game's shader FSR3. (If 3.1.x ALSO crashes, gForceProvider3x is set so we won't
@@ -1249,6 +1801,8 @@ static void DoRenderEvent(int eventId)
         return;
     }
     e.firstDispatch = false;
+    if (p.flags & FSR4F_FRAMEGEN)
+        FgPrepare(e, p, slot);
     if (prof) { double n = NowMs(); tRecord = n - tPrev; tPrev = n; }
 
     e.cmdList->Close();
@@ -1262,6 +1816,8 @@ static void DoRenderEvent(int eventId)
     // --- D3D11: wait for the upscale on the GPU timeline, then copy into Unity's output RT.
     gCtx11_4->Wait(gFence11.Get(), done);
     gCtx11->CopyResource(outTex.Get(), e.output.tex11.Get());
+
+    OfxrAfterUpscale(eye, outTex.Get(), p);
 
     if (prof)
     {
@@ -1329,7 +1885,7 @@ FSR4_EXPORT int Fsr4Preflight(void* anyUnityTexture, int flags)
         return gStatus.load();
     DestroyEyeContext(probe);
     gStatus = FSR4_OK;
-    LogV("[FSR4] preflight OK — active provider: %s", gActiveVersionName);
+    LogV("[FSR4] preflight OK");
     return FSR4_OK;
 }
 
@@ -1362,20 +1918,34 @@ FSR4_EXPORT void* Fsr4GetRenderEventFunc()
     return (void*)&OnRenderEvent;
 }
 
+// 0 off, 1 the headset image (Fsr4GetOfxrEventFunc's event at the end of each eye), 2 the upscaled image
+FSR4_EXPORT void Fsr4SetOfxrGuides(int mode)
+{
+    gOfxrMode.store(mode);
+}
+
+// bit 0 turns the X scale round, bit 1 the Y scale (the FSR4 dispatch's), for OFXR's copy only
+FSR4_EXPORT void Fsr4SetOfxrMotionFlip(int flags)
+{
+    gOfxrMotionFlip.store(flags);
+}
+
+FSR4_EXPORT void* Fsr4GetOfxrEventFunc()
+{
+    return (void*)&OnOfxrEvent;
+}
+
 FSR4_EXPORT int Fsr4GetStatus()
 {
     return gStatus.load();
 }
 
-FSR4_EXPORT int Fsr4IsFsr4Active()
-{
-    return gChosenIsFsr4 ? 1 : 0;
-}
-
+// What draws, for the log ("FSR4 4.1.2 (FP8)"); empty until the first upscaler exists
 FSR4_EXPORT int Fsr4GetActiveVersion(char* buf, int cap)
 {
     if (!buf || cap <= 0)
         return 0;
+    std::lock_guard<std::mutex> lock(gLogMutex);
     strncpy_s(buf, cap, gActiveVersionName, _TRUNCATE);
     return (int)strlen(buf);
 }
@@ -1416,6 +1986,8 @@ FSR4_EXPORT void Fsr4Shutdown()
 {
     std::lock_guard<std::recursive_mutex> lock(gRenderMutex);
     WaitQueueIdle();
+    OfxrRelease(gOfxrEyes[0]);
+    OfxrRelease(gOfxrEyes[1]);
     for (int e = 0; e < 2; e++)
     {
         ReleaseEyeResources(gEyes[e]);

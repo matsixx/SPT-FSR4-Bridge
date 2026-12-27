@@ -2,5 +2,15 @@ bin/
 obj/
 .vs/
 native/build/
+Tools/FgTest/build/
+Tools/FfxProbe/build/
+Tools/ModelTest/build/
 *.user
 libs/
+
+# Shader sources are private: they live only in the Unity project and ship compiled in the bundles.
+*.shader
+*.cginc
+*.hlsl
+*.compute
+*ShaderPatcher*.cs

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- SPT 4.1 -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <DefineConstants>$(DefineConstants);SPT41</DefineConstants>
+    <OutputPath>..\bin\$(Configuration)\SPT41\</OutputPath>
+    <GameFolder>F:\SPT4.1</GameFolder>
+    <LoaderFolder>$(GameFolder)\BepInEx\core</LoaderFolder>
+    <ManagedFolder>$(GameFolder)\EscapeFromTarkov_Data\Managed</ManagedFolder>
+  </PropertyGroup>
+
+  <!-- References come from an SPT 4.1 install, but for two copies in libs with everything made public (compile-time only):
+       the game's Unity.Postprocessing.Runtime for SSAAImpl / TemporalAntialiasing internals, and SPT-VR for
+       VRJitterComponent. SPT-VR is a soft dependency: flatscreen installs never touch the VR-typed code path
+       (NoInlining + SptVrPresent gate). -->
+  <ItemGroup>
+    <Reference Include="$(LoaderFolder)\0Harmony.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\BepInEx.dll" Private="false" />
+    <Reference Include="$(GameFolder)\BepInEx\plugins\spt\spt-reflection.dll" Private="false" />
+    <Reference Include="$(GameFolder)\BepInEx\plugins\spt\spt-common.dll" Private="false" />
+    <Reference Include="$(ManagedFolder)\UnityEngine.dll" Private="false" />
+    <Reference Include="$(ManagedFolder)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="..\libs\Unity.Postprocessing.Runtime.dll" Private="false" />
+    <Reference Include="..\libs\ModSupport\SPT-VR.dll" Private="false" />
+  </ItemGroup>
+
+</Project>

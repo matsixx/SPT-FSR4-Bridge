@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- BepInEx preloader patcher for SPT 5.0: starts frame generation before the game's window exists. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputPath>..\..\bin\$(Configuration)\SPT50\</OutputPath>
+    <GameFolder>F:\SPT5.0</GameFolder>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="$(GameFolder)\BepInEx\core\BepInEx.Core.dll" Private="false" />
+    <Reference Include="$(GameFolder)\BepInEx\core\BepInEx.Preloader.Core.dll" Private="false" />
+  </ItemGroup>
+
+</Project>

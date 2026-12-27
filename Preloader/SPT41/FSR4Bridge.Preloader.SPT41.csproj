@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- BepInEx preloader patcher for SPT 4.1: starts frame generation before the game's window exists. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <OutputPath>..\..\bin\$(Configuration)\SPT41\</OutputPath>
+    <GameFolder>F:\SPT4.1</GameFolder>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="$(GameFolder)\BepInEx\core\BepInEx.dll" Private="false" />
+    <Reference Include="$(GameFolder)\BepInEx\core\Mono.Cecil.dll" Private="false" />
+  </ItemGroup>
+
+</Project>
